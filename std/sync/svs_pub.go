@@ -18,11 +18,14 @@ type SvsPub struct {
 	SeqNum uint64
 	// IsSnapshot is true if this is a snapshot.
 	IsSnapshot bool
-	// State is the state after this publication is applied.
+	// State is the fetched resume state for legacy ordered delivery. With
+	// OnStateChange enabled, persist through that callback after Ack instead.
 	State enc.Wire
 
 	// subcribers is the list of subscribers.
 	subcribers []func(SvsPub)
+	// onAck records durable handling when explicit acknowledgement is enabled.
+	onAck func() error
 }
 
 // Bytes gets the bytes of the data publication.
@@ -31,4 +34,14 @@ type SvsPub struct {
 // Using Content directly is more efficient whenever possible.
 func (p *SvsPub) Bytes() []byte {
 	return p.Content.Join()
+}
+
+// Ack records durable handling of this publication, or the entire supplied
+// snapshot. It is idempotent and has the same meaning in both delivery modes.
+// With OnStateChange unset, it is a no-op for legacy ordered callers.
+func (p SvsPub) Ack() error {
+	if p.onAck == nil {
+		return nil
+	}
+	return p.onAck()
 }
