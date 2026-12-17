@@ -258,7 +258,9 @@ func (s *SvsALO) retryDelay(failureCount uint) time.Duration {
 func (s *SvsALO) fetchPublication(publisher enc.Name, bootTime, seqNo uint64, fetch *aloFetch) {
 	// ConsumeExt may invoke its callback synchronously on a local error.
 	go s.client.ConsumeExt(ndn.ConsumeExtArgs{
-		Name: s.objectName(publisher, bootTime, seqNo), OnCertExpired: s.opts.Svs.OnCertExpired,
+		Name:          s.objectName(publisher, bootTime, seqNo),
+		TryStore:      s.opts.TryStore,
+		OnCertExpired: s.opts.Svs.OnCertExpired,
 		Callback: func(status ndn.ConsumeState) {
 			s.completeFetch(publisher, bootTime, seqNo, fetch, status)
 		},

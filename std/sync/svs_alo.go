@@ -70,6 +70,9 @@ type SvsAloOpts struct {
 	// the state mutex. Required for Unordered; nil preserves legacy ordered delivery.
 	OnStateChange func(enc.Wire)
 
+	// TryStore checks local storage for publication and history snapshot segments.
+	TryStore bool
+
 	// MulticastPrefix is a prefix to prepend to Sync Interests
 	MulticastPrefix enc.Name
 }
@@ -180,6 +183,7 @@ func NewSvsALO(opts SvsAloOpts) (*SvsALO, error) {
 	}
 	if history, ok := s.opts.Snapshot.(*SnapshotNodeHistory); ok {
 		history.OnCertExpired = s.opts.Svs.OnCertExpired
+		history.tryStore = s.opts.TryStore
 	}
 
 	return s, nil
