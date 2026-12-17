@@ -19,6 +19,7 @@ import (
 )
 
 var group, _ = enc.NameFromStr("/ndn/svs")
+var publisherKey = group.Append(enc.NewKeywordComponent("publisher"))
 var name enc.Name
 var svsalo *ndn_sync.SvsALO
 var store ndn.Store
@@ -80,13 +81,24 @@ func main() {
 	}
 	defer client.Stop()
 
+	initial, err := ndn_sync.RestorePublisher(readState(group), readState(publisherKey))
+	if err != nil {
+		panic(err)
+	}
+	checkpoint, err := ndn_sync.NewCheckpoint(initial, func(state enc.Wire) error {
+		return commitState(group, state)
+	})
+	if err != nil {
+		panic(err)
+	}
+
 	// Create a new SVS ALO instance
 	svsalo, err = ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 		// Name is the name of the node
 		Name: name,
 
 		// Initial state is the state of the node
-		InitialState: readState(),
+		InitialState: initial,
 
 		// Svs is the Sync group options
 		Svs: ndn_sync.SvSyncOpts{
@@ -133,7 +145,9 @@ func main() {
 		}
 
 		// Commit the state after processing the publication
-		commitState(pub.State)
+		if err := checkpoint.Mark(pub); err != nil {
+			log.Error(nil, "Unable to save checkpoint", "err", err)
+		}
 	})
 
 	// Announce our name prefixes to the network
@@ -228,10 +242,11 @@ func publish(content []byte) {
 	_, state, err := svsalo.Publish(enc.Wire{content})
 	if err != nil {
 		log.Error(nil, "Unable to publish message", "err", err)
+		return
 	}
-
-	// Commit the state after processing our own publication
-	commitState(state)
+	if err := commitState(publisherKey, state); err != nil {
+		log.Error(nil, "Unable to save publisher state", "err", err)
+	}
 }
 
 // publishBlob creates a new blob and publishes a BlobFetch command for repo
@@ -263,21 +278,19 @@ func publishBlob(content []byte) {
 	publish(cmd.Encode().Join())
 }
 
-// (AI GENERATED DESCRIPTION): Commits the provided state to the NDN object store under the current Sync group, persisting the state atomically.
-func commitState(state enc.Wire) {
-	// Once a publication is processed, ideally the application should persist
-	// it's own state and the state of the Sync group *atomically*.
+// commitState saves the group checkpoint or publisher state under its own key.
+func commitState(key enc.Name, state enc.Wire) error {
+	// Once a publication is processed, the application should ideally persist
+	// its own state and the Sync group checkpoint atomically.
 	//
 	// Applications can use their own data structures to store the state.
 	// In this example, we use the NDN object store to persist the state.
-	store.Put(group, state.Join())
+	return store.Put(key, state.Join())
 }
 
-// (AI GENERATED DESCRIPTION): Retrieves the persisted state from the object store and returns it as an `enc.Wire`, or `nil` if no state has been stored.
-func readState() enc.Wire {
-	// Read the state from the object store
-	// See commitState for more information
-	stateWire, err := store.Get(group, false)
+// readState returns the state saved by commitState, or nil if none was stored.
+func readState(key enc.Name) enc.Wire {
+	stateWire, err := store.Get(key, false)
 	if err != nil {
 		panic("unable to get state (store is broken)")
 	}

@@ -18,14 +18,16 @@ type SvsPub struct {
 	SeqNum uint64
 	// IsSnapshot is true if this is a snapshot.
 	IsSnapshot bool
-	// State is the fetched resume state for legacy ordered delivery. With
-	// OnStateChange enabled, persist through that callback after Ack instead.
+	// State carries the sync vector for Checkpoint.Mark. Saving it directly
+	// does not record any completed publications.
 	State enc.Wire
+
+	// Coverage identifies the sequences represented by a snapshot. Applications
+	// can mark them processed after all of its required content is recoverable.
+	Coverage []SvsPubRange
 
 	// subcribers is the list of subscribers.
 	subcribers []func(SvsPub)
-	// onAck records durable handling when explicit acknowledgement is enabled.
-	onAck func() error
 }
 
 // Bytes gets the bytes of the data publication.
@@ -36,12 +38,10 @@ func (p *SvsPub) Bytes() []byte {
 	return p.Content.Join()
 }
 
-// Ack records durable handling of this publication, or the entire supplied
-// snapshot. It is idempotent and has the same meaning in both delivery modes.
-// With OnStateChange unset, it is a no-op for legacy ordered callers.
-func (p SvsPub) Ack() error {
-	if p.onAck == nil {
-		return nil
-	}
-	return p.onAck()
+// SvsPubRange identifies inclusive publication coverage for one publisher/boot.
+type SvsPubRange struct {
+	Publisher enc.Name
+	BootTime  uint64
+	First     uint64
+	Last      uint64
 }

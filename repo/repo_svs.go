@@ -79,10 +79,18 @@ func (r *RepoSvs) Start() (err error) {
 		return err
 	}
 
+	initial := r.readState()
+	checkpoint, err := ndn_sync.NewCheckpoint(initial, r.commitState)
+	if err != nil {
+		return err
+	}
+
 	// Start SVS ALO
 	r.svsalo, err = ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 		Name:         enc.Name{enc.NewKeywordComponent("repo")}, // unused
-		InitialState: r.readState(),
+		InitialState: initial,
+		Unordered:    true,
+		TryStore:     true,
 		Svs: ndn_sync.SvSyncOpts{
 			Client:            r.client,
 			GroupPrefix:       r.cmd.Group.Name,
@@ -124,7 +132,7 @@ func (r *RepoSvs) Start() (err error) {
 
 		// Stop may have interrupted a pending job write.
 		if !r.stopped() {
-			if err := r.commitState(pub.State); err != nil {
+			if err := checkpoint.Mark(pub); err != nil {
 				log.Error(r, "Failed to save ALO state", "err", err)
 			}
 		}

@@ -83,13 +83,6 @@ func (m SvMap[V]) IsNewerThan(other SvMap[V], cmp func(V, V) bool) bool {
 // Encode the state vector map to a StateVector.
 // seq is the function to get the sequence number
 func (m SvMap[V]) Encode(seq func(V) uint64) *spec_svs.StateVector {
-	return m.encode(func(_ enc.Name, entry SvMapVal[V]) uint64 {
-		return seq(entry.Value)
-	})
-}
-
-// encode lets internal selectors use the publisher and boot as well as the value.
-func (m SvMap[V]) encode(seq func(enc.Name, SvMapVal[V]) uint64) *spec_svs.StateVector {
 	entries := make([]*spec_svs.StateVectorEntry, 0, len(m))
 
 	// Pre-allocate the slice for sequence entries
@@ -108,7 +101,7 @@ func (m SvMap[V]) encode(seq func(enc.Name, SvMapVal[V]) uint64) *spec_svs.State
 		seqNoEntries = seqNoEntries[len(vals):]
 
 		for _, val := range vals {
-			if seqNo := seq(name, val); seqNo > 0 {
+			if seqNo := seq(val.Value); seqNo > 0 {
 				entry.SeqNoEntries = append(entry.SeqNoEntries, &spec_svs.SeqNoEntry{
 					BootstrapTime: val.Boot,
 					SeqNo:         seqNo,

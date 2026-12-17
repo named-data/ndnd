@@ -26,6 +26,10 @@ type svsDataState struct {
 	// SnapBlock is the snapshot block flag.
 	// If non-zero, fetching is blocked.
 	SnapBlock int
+
+	fetches        map[uint64]*aloFetch
+	preferRetry    bool
+	receivedRanges []*svs_ps.SeqNoRange
 }
 
 // (AI GENERATED DESCRIPTION): Builds the full name for a data object by appending the node
@@ -74,9 +78,6 @@ func (s *SvsALO) produceObject(content enc.Wire) (enc.Name, enc.Wire, error) {
 		panic("[BUG] sequence number mismatch - who changed it?")
 	}
 
-	if s.opts.OnStateChange != nil {
-		s.notifyStateChange()
-	}
 	return name, s.instanceState(), nil
 }
 
@@ -88,35 +89,45 @@ type aloFetch struct {
 	retryTimer   *time.Timer
 }
 
-// aloProgress tracks consumer fetching and acknowledgements for one publisher boot.
-type aloProgress struct {
-	fetches      map[uint64]*aloFetch
-	preferRetry  bool
-	ackedThrough uint64
-	ackedRanges  []*svs_ps.SeqNoRange
+// receivedEnd returns the end of a startup receive range containing seqNo.
+// These ranges are read only after startup; application processing is separate.
+func (entry *svsDataState) receivedEnd(seqNo uint64) uint64 {
+	for _, r := range entry.receivedRanges {
+		if seqNo < r.First {
+			break
+		}
+		if seqNo <= r.Last {
+			return r.Last
+		}
+	}
+	return 0
 }
 
-// aloDelivery holds receiver progress, scheduling, and shutdown state.
+// advanceKnown follows completed fetches and startup receive ranges.
+// It runs under the ALO state mutex; active requests keep their fetch slots.
+func (entry *svsDataState) advanceKnown() {
+	for entry.Known != ^uint64(0) {
+		next := entry.Known + 1
+		if end := entry.receivedEnd(next); end > 0 {
+			entry.Known = end
+			continue
+		}
+		ready := entry.fetches[next]
+		if ready == nil || !ready.fetched {
+			break
+		}
+		entry.Known = next
+		delete(entry.fetches, next)
+	}
+}
+
+// aloDelivery holds scheduling and shutdown state.
 type aloDelivery struct {
 	bootIndex map[string]int
-	progress  SvMap[*aloProgress]
 	stopped   bool
 	done      chan struct{}
 	// sendMutex preserves batch order without holding the state mutex on outpipe.
 	sendMutex gosync.Mutex
-}
-
-func (s *SvsALO) getProgress(publisherKey string, bootTime uint64) *aloProgress {
-	progress := s.delivery.progress.Get(publisherKey, bootTime)
-	if progress == nil {
-		entry := s.state.Get(publisherKey, bootTime)
-		progress = &aloProgress{
-			ackedThrough: entry.Known,
-			fetches:      make(map[uint64]*aloFetch),
-		}
-		s.delivery.progress.Set(publisherKey, bootTime, progress)
-	}
-	return progress
 }
 
 func (s *SvsALO) stopDelivery() {
@@ -125,13 +136,11 @@ func (s *SvsALO) stopDelivery() {
 	}
 	s.delivery.stopped = true
 	close(s.delivery.done)
-	for _, entries := range s.delivery.progress {
+	for _, entries := range s.state {
 		for _, entry := range entries {
-			if progress := entry.Value; progress != nil {
-				for _, fetch := range progress.fetches {
-					if fetch.retryTimer != nil {
-						fetch.retryTimer.Stop()
-					}
+			for _, fetch := range entry.Value.fetches {
+				if fetch.retryTimer != nil {
+					fetch.retryTimer.Stop()
 				}
 			}
 		}
@@ -139,17 +148,13 @@ func (s *SvsALO) stopDelivery() {
 }
 
 // nextFetch chooses retries and new publications fairly within one boot.
-func (s *SvsALO) nextFetch(
-	entry svsDataState,
-	progress *aloProgress,
-	now time.Time,
-) (uint64, *aloFetch) {
+func (entry *svsDataState) nextFetch(now time.Time) (uint64, *aloFetch) {
 	known := entry.Known
 	var retrySeq uint64
 	var retryFetch *aloFetch
-	for seqNo, fetch := range progress.fetches {
+	for seqNo, fetch := range entry.fetches {
 		if !fetch.inFlight && !fetch.fetched && seqNo > known &&
-			progress.ackedEnd(seqNo) == 0 && !fetch.retryAt.After(now) {
+			entry.receivedEnd(seqNo) == 0 && !fetch.retryAt.After(now) {
 			if retryFetch == nil || fetch.retryAt.Before(retryFetch.retryAt) ||
 				(fetch.retryAt.Equal(retryFetch.retryAt) && seqNo < retrySeq) {
 				retrySeq, retryFetch = seqNo, fetch
@@ -159,22 +164,25 @@ func (s *SvsALO) nextFetch(
 	nextSeq := max(entry.Pending, known)
 	for nextSeq < entry.Latest {
 		nextSeq++
-		if end := progress.ackedEnd(nextSeq); end > 0 {
+		if end := entry.receivedEnd(nextSeq); end > 0 {
 			nextSeq = end
 		} else {
 			break
 		}
 	}
 	canFetchNew := entry.Pending < entry.Latest && nextSeq > known &&
-		nextSeq <= entry.Latest && progress.ackedEnd(nextSeq) == 0
-	if retryFetch != nil && (!canFetchNew || progress.preferRetry) {
-		progress.preferRetry = false
+		nextSeq <= entry.Latest && entry.receivedEnd(nextSeq) == 0
+	if retryFetch != nil && (!canFetchNew || entry.preferRetry) {
+		entry.preferRetry = false
 		return retrySeq, retryFetch
 	}
 	if canFetchNew {
-		progress.preferRetry = true
+		entry.preferRetry = true
 		fetch := &aloFetch{}
-		progress.fetches[nextSeq] = fetch
+		if entry.fetches == nil {
+			entry.fetches = make(map[uint64]*aloFetch)
+		}
+		entry.fetches[nextSeq] = fetch
 		return nextSeq, fetch
 	}
 	return 0, nil
@@ -194,8 +202,7 @@ func (s *SvsALO) scheduleFetches(publisher enc.Name) {
 	}
 	inFlightCount := uint64(0)
 	for _, entry := range entries {
-		progress := s.getProgress(publisherKey, entry.Boot)
-		for _, fetch := range progress.fetches {
+		for _, fetch := range entry.Value.fetches {
 			if fetch.inFlight {
 				inFlightCount++
 			}
@@ -210,12 +217,11 @@ func (s *SvsALO) scheduleFetches(publisher enc.Name) {
 		for offset := 0; offset < len(entries); offset++ {
 			index := (start + offset) % len(entries)
 			bootTime := entries[index].Boot
-			entry := s.state.Get(publisherKey, bootTime)
+			entry := &entries[index].Value
 			if !s.opts.Unordered && entry.SnapBlock != 0 {
 				continue
 			}
-			progress := s.getProgress(publisherKey, bootTime)
-			seqNo, fetch := s.nextFetch(entry, progress, time.Now())
+			seqNo, fetch := entry.nextFetch(time.Now())
 			if fetch == nil {
 				continue
 			}
@@ -224,9 +230,7 @@ func (s *SvsALO) scheduleFetches(publisher enc.Name) {
 				fetch.retryTimer.Stop()
 				fetch.retryTimer = nil
 			}
-			entry = s.state.Get(publisherKey, bootTime)
 			entry.Pending = max(entry.Pending, seqNo)
-			s.state.Set(publisherKey, bootTime, entry)
 			s.delivery.bootIndex[publisherKey] = (index + 1) % len(entries)
 			inFlightCount++
 			s.fetchPublication(publisher, bootTime, seqNo, fetch)
@@ -283,14 +287,14 @@ func (s *SvsALO) completeFetch(
 			s.queuePub(pub)
 		}
 	}()
-	progress := s.getProgress(publisher.TlvStr(), bootTime)
-	if s.delivery.stopped || progress.fetches[seqNo] != fetch || !fetch.inFlight {
+	key := publisher.TlvStr()
+	entry := s.state.Get(key, bootTime)
+	if s.delivery.stopped || entry.fetches[seqNo] != fetch || !fetch.inFlight {
 		return
 	}
 	fetch.inFlight = false
-	entry := s.state.Get(publisher.TlvStr(), bootTime)
-	if seqNo <= entry.Known || progress.ackedEnd(seqNo) > 0 {
-		delete(progress.fetches, seqNo)
+	if seqNo <= entry.Known || entry.receivedEnd(seqNo) > 0 {
+		delete(entry.fetches, seqNo)
 		s.scheduleFetches(publisher)
 		return
 	}
@@ -301,7 +305,7 @@ func (s *SvsALO) completeFetch(
 		fetch.retryTimer = time.AfterFunc(delay, func() {
 			s.mutex.Lock()
 			defer s.mutex.Unlock()
-			if !s.delivery.stopped && progress.fetches[seqNo] == fetch {
+			if !s.delivery.stopped && s.state.Get(key, bootTime).fetches[seqNo] == fetch {
 				fetch.retryTimer = nil
 				s.scheduleFetches(publisher)
 			}
@@ -321,35 +325,20 @@ func (s *SvsALO) completeFetch(
 		BootTime:  bootTime,
 		SeqNum:    seqNo,
 	}
-	if s.opts.OnStateChange != nil {
-		pub.onAck = s.makeAck([]aloPubRange{
-			{publisher: publisher, bootTime: bootTime, first: seqNo, last: seqNo},
-		})
-	}
+
 	if !s.opts.Unordered {
 		if entry.PendingPubs == nil {
 			entry.PendingPubs = make(map[uint64]SvsPub)
-			s.state.Set(publisher.TlvStr(), bootTime, entry)
+			s.state.Set(key, bootTime, entry)
 		}
 		entry.PendingPubs[seqNo] = pub
 		outgoing = s.collectOrdered(publisher, bootTime)
 		s.scheduleFetches(publisher)
 		return
 	}
-	for entry.Known != ^uint64(0) {
-		next := entry.Known + 1
-		if end := progress.ackedEnd(next); end > 0 {
-			entry.Known = end
-			continue
-		}
-		ready := progress.fetches[next]
-		if ready == nil || !ready.fetched {
-			break
-		}
-		entry.Known = next
-		delete(progress.fetches, next)
-	}
-	s.state.Set(publisher.TlvStr(), bootTime, entry)
+	entry.advanceKnown()
+	entry.Pending = max(entry.Pending, entry.Known)
+	s.state.Set(key, bootTime, entry)
 	pub.State = s.instanceState()
 	pub.subcribers = slices.Collect(s.nodePs.Subs(publisher))
 	s.scheduleFetches(publisher)
@@ -364,7 +353,7 @@ func (s *SvsALO) collectOrdered(publisher enc.Name, bootTime uint64) []SvsPub {
 	var pubs []SvsPub
 	for entry.Known != ^uint64(0) {
 		next := entry.Known + 1
-		if end := s.getProgress(key, bootTime).ackedEnd(next); end > 0 {
+		if end := entry.receivedEnd(next); end > 0 {
 			entry.Known = end
 			s.state.Set(key, bootTime, entry)
 			continue
@@ -375,7 +364,7 @@ func (s *SvsALO) collectOrdered(publisher enc.Name, bootTime uint64) []SvsPub {
 		}
 		entry.Known = pub.SeqNum
 		delete(entry.PendingPubs, next)
-		delete(s.getProgress(key, bootTime).fetches, next)
+		delete(entry.fetches, next)
 		s.state.Set(key, bootTime, entry)
 		pub.State = s.instanceState()
 		pub.subcribers = slices.Collect(s.nodePs.Subs(publisher))
@@ -408,16 +397,13 @@ func (s *SvsALO) snapRecvCallback(callback snapRecvCallback) {
 		}
 	}()
 
-	var before SvMap[uint64]
-	if s.opts.OnStateChange != nil {
-		before = make(SvMap[uint64])
-		for key, entries := range s.state {
-			for _, entry := range entries {
-				before.Set(key, entry.Boot, entry.Value.Known)
-				s.getProgress(key, entry.Boot)
-			}
+	before := make(SvMap[uint64])
+	for key, entries := range s.state {
+		for _, entry := range entries {
+			before.Set(key, entry.Boot, entry.Value.Known)
 		}
 	}
+
 	pub, err := callback(s.state)
 	if err != nil {
 		s.queueError(err)
@@ -426,33 +412,38 @@ func (s *SvsALO) snapRecvCallback(callback snapRecvCallback) {
 	if pub.Content == nil {
 		return
 	}
-	if s.opts.OnStateChange != nil {
-		var covered []aloPubRange
-		for publisher, entries := range s.state.Iter() {
-			key := publisher.TlvStr()
-			for _, entry := range entries {
-				previous := before.Get(key, entry.Boot)
-				if s.delivery.progress.Get(key, entry.Boot) == nil {
-					s.delivery.progress.Set(key, entry.Boot, &aloProgress{
-						ackedThrough: previous,
-						fetches:      make(map[uint64]*aloFetch),
-					})
-				}
-				if entry.Value.Known > previous {
-					covered = append(covered, aloPubRange{
-						publisher: publisher,
-						bootTime:  entry.Boot,
-						first:     previous + 1,
-						last:      entry.Value.Known,
-					})
-				}
-				value := entry.Value
-				value.Latest = max(value.Latest, value.Known)
-				s.state.Set(key, entry.Boot, value)
+	for publisher, entries := range s.state.Iter() {
+		key := publisher.TlvStr()
+		for _, entry := range entries {
+			previous := before.Get(key, entry.Boot)
+			if entry.Value.Known > previous {
+				pub.Coverage = append(pub.Coverage, SvsPubRange{
+					Publisher: publisher.Clone(), BootTime: entry.Boot,
+					First: previous + 1, Last: entry.Value.Known,
+				})
 			}
+			value := entry.Value
+			if s.opts.Unordered {
+				value.advanceKnown()
+			}
+			for seq, fetch := range value.fetches {
+				if seq <= value.Known && !fetch.inFlight {
+					if fetch.retryTimer != nil {
+						fetch.retryTimer.Stop()
+						fetch.retryTimer = nil
+					}
+					delete(value.fetches, seq)
+				}
+			}
+			for seq := range value.PendingPubs {
+				if seq <= value.Known {
+					delete(value.PendingPubs, seq)
+				}
+			}
+			value.Pending = max(value.Pending, value.Known)
+			value.Latest = max(value.Latest, value.Known)
+			s.state.Set(key, entry.Boot, value)
 		}
-		pub.onAck = s.makeAck(covered)
-		s.notifyStateChange()
 	}
 	pub.State = s.instanceState()
 	pub.subcribers = slices.Collect(s.nodePs.Subs(pub.Publisher))

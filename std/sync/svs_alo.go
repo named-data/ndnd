@@ -16,8 +16,6 @@ type SvsALO struct {
 	opts SvsAloOpts
 	// delivery holds shared fetch scheduling and shutdown state.
 	delivery *aloDelivery
-	// stateChanges schedules serialized resume-state callbacks in explicit Ack mode.
-	stateChanges chan struct{}
 	// svs is the underlying Sync Transport.
 	svs *SvSync
 	// client is the object client.
@@ -65,10 +63,6 @@ type SvsAloOpts struct {
 	// Unordered delivers validated publications without waiting for earlier sequences.
 	// SnapshotNodeLatest is not supported: it discards old boot histories.
 	Unordered bool
-	// OnStateChange enables explicit Ack in either delivery mode. Save this resume
-	// state before returning. It runs serially with subscriber callbacks, outside
-	// the state mutex. Required for Unordered; nil preserves legacy ordered delivery.
-	OnStateChange func(enc.Wire)
 
 	// TryStore checks local storage for publication and history snapshot segments.
 	TryStore bool
@@ -104,9 +98,6 @@ func NewSvsALO(opts SvsAloOpts) (*SvsALO, error) {
 	}
 
 	if s.opts.Unordered {
-		if s.opts.OnStateChange == nil {
-			return nil, errors.New("unordered delivery requires OnStateChange for explicit Ack")
-		}
 		if _, latest := s.opts.Snapshot.(*SnapshotNodeLatest); latest {
 			return nil, errors.New(
 				"unordered delivery requires retained publication history, not SnapshotNodeLatest",
@@ -116,12 +107,7 @@ func NewSvsALO(opts SvsAloOpts) (*SvsALO, error) {
 
 	s.delivery = &aloDelivery{
 		bootIndex: make(map[string]int),
-		progress:  NewSvMap[*aloProgress](0),
 		done:      make(chan struct{}),
-	}
-
-	if s.opts.OnStateChange != nil {
-		s.stateChanges = make(chan struct{}, 1)
 	}
 
 	// Default options
@@ -323,11 +309,6 @@ func (s *SvsALO) run() {
 			for _, subscription := range pub.subcribers {
 				subscription(pub)
 			}
-		case <-s.stateChanges:
-			s.mutex.Lock()
-			state := s.instanceState()
-			s.mutex.Unlock()
-			s.opts.OnStateChange(state)
 		case err := <-s.errpipe:
 			s.onError(err)
 		case publ := <-s.publpipe:
@@ -352,10 +333,6 @@ func (s *SvsALO) onSvsUpdate(update SvSyncUpdate) {
 	entry := s.state.Get(hash, update.Boot)
 	entry.Latest = max(entry.Latest, update.High)
 	s.state.Set(hash, update.Boot, entry)
-	if s.opts.OnStateChange != nil {
-		s.getProgress(hash, update.Boot)
-		s.notifyStateChange()
-	}
 
 	// Check if we want to queue new fetch for this update.
 	s.scheduleFetches(update.Name)
