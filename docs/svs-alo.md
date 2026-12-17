@@ -1,85 +1,58 @@
 # Ordered and unordered delivery in SvsALO
 
 `SvsALO` supports ordered and unordered delivery over the same SVS discovery
-and object-fetching machinery. Delivery order and durable receive progress are
-separate choices. Ordered delivery is the default; explicit application
-acknowledgement is available in either mode and required for unordered delivery.
+and object-fetching machinery. Ordered delivery is the default. Applications
+choose when to save progress through an independent `Checkpoint` helper.
+Neither mode requires a live acknowledgement to ALO.
 
-This document describes the `SvsALO` delivery contract, implementation boundaries,
-and trade-offs. The underlying SVS protocol and forwarder are outside its scope.
-Publication contents are opaque to this library; application protocols and their
-integration are also outside this document's scope.
+Publication contents are opaque to this library. Application protocols, storage,
+and transaction boundaries are outside its scope. The underlying SVS protocol
+and forwarder do not change with the receiver's delivery mode.
 
-## 1. Why two delivery modes?
+## 1. Three separate responsibilities
 
-An advertised sequence number tells a receiver that publications exist. It does
-not guarantee that every earlier publication is currently retrievable. An old
-publication may be unavailable while newer publications remain available.
+1. The fetch scheduler decides which objects can be requested now.
+2. The delivery mode decides which fetched publications can reach subscribers.
+3. The application decides which processing results are durable and can be skipped
+   after restart.
 
-For an application that interprets publications as a sequential log, delivering
-later entries before a missing entry can be incorrect. Ordered delivery keeps
-that sequencing at the transport boundary.
+Fetching a publication does not establish that its application effects are saved.
+A subscriber may need referenced objects or dependencies, or it may hand work to
+another application worker. `SvsALO` does not track that work or receive live
+completion notifications.
 
-Other applications can use independent updates before all history arrives.
-Holding every later update behind an unrelated missing publication delays useful
-work. Unordered delivery lets the application decide which received updates it
-can use and which need to wait for dependencies.
+## 2. Configuration
 
-The delivery contract separates three questions:
+| Option | Meaning |
+| --- | --- |
+| `Unordered: false` | Default; deliver in publisher/boot sequence order |
+| `Unordered: true` | Deliver available ordinary publications without waiting for earlier sequences |
+| `InitialState` | Saved checkpoint for this instance |
 
-1. Can another publication be fetched with the available concurrency?
-2. Can a fetched publication be delivered to the application?
-3. Has the application made it safe to omit that publication after restart?
+Both modes accept the same checkpoint, including gaps.
+The mode is receiver-local: ordered and unordered receivers can
+consume the same group without negotiating with publishers or changing object
+names or payloads. Normal object-client validation remains in effect.
 
-The fetch scheduler answers the first question, the delivery mode answers the
-second, and explicit Ack plus saved resume state answers the third.
+There is no `Ack()` method or `OnStateChange` callback. The application records
+its own completed processing without notifying the running transport.
 
-## 2. Configuration and compatibility
+## 3. Delivery order
 
-| Configuration | Delivery | How the application saves receive progress |
+An ordinary publication is identified by publisher name, boot time, and sequence
+number. Ordered delivery applies within that publisher/boot stream. It provides
+no total order across publishers or different boots.
+
+Suppose 1 is unavailable while 2 through 5 are fetched:
+
+| Point in time | Ordered | Unordered |
 | --- | --- | --- |
-| `Unordered: false`, `OnStateChange: nil` | Ordered; default | Handle the publication, then save `pub.State` |
-| `Unordered: false`, `OnStateChange` set | Ordered with explicit Ack | Save application data, call `pub.Ack()`, persist callback state |
-| `Unordered: true`, `OnStateChange` set | Unordered with explicit Ack | Same Ack contract as ordered mode |
-| `Unordered: true`, `OnStateChange: nil` | Invalid | Constructor returns an error |
+| Before 1 arrives | Buffer 2 through 5 | Deliver 2 through 5 |
+| After 1 arrives | Deliver 1 through 5 in order | Deliver 1; later publications may already have arrived |
 
-`Ack()` is a no-op for the default ordered configuration. Setting
-`OnStateChange` explicitly opts into acknowledgement semantics, including when
-`Unordered` is false. The absence of an Ack call has different consequences
-in these two configurations; examples must identify which contract they use.
-
-The default ordered configuration does not require acknowledgement. Both
-delivery modes use the shared fetch scheduler and retry policy described below.
-
-The mode is a receiver-local choice. Ordered and unordered receivers can consume
-publications from the same group without negotiating with the publisher. Object
-names, publication contents, and normal validation configuration do not acquire
-a different network format. Explicit ordered and unordered delivery use the same
-resume representation, so changing that delivery choice does not require a
-second persistent-state format. Snapshot-strategy restrictions still apply.
-
-## 3. What ordering means
-
-An ordinary publication is identified by its publisher name, boot time, and
-sequence number. Ordered delivery applies within that publisher/boot stream.
-It provides no total ordering across publishers or across their different boots.
-The snapshot strategy may additionally replace or cover historical sequences.
-
-Suppose sequence 1 is missing and fetches 2 through 5 succeed:
-
-| Point in time | Ordered delivery | Unordered delivery |
-| --- | --- | --- |
-| Before 1 arrives | No publication delivered | 2, 3, 4, and 5 can be delivered |
-| After 1 arrives | Deliver 1, 2, 3, 4, 5 | Deliver 1; later sequences may already have been delivered |
-
-Unordered means there is no requirement to wait for an earlier sequence. It does
-not promise a particular completion order, random order, or concurrent callbacks.
-Subscriber callbacks are serialized by the `SvsALO` event loop.
-
-Explicit Ack does not gate delivery of the next publication. In ordered mode,
-once publications are fetched in a contiguous sequence, the application can
-receive the sequence even if it has not acknowledged earlier deliveries. Those
-unacknowledged deliveries remain eligible for recovery after restart.
+Unordered delivery does not promise random order or concurrent subscriber calls.
+Publication callbacks are serialized by the ALO event loop. Application processing completion
+has no effect on the fetch budget or eligibility of later deliveries.
 
 ## 4. Fetch flow control and head-of-line blocking
 
@@ -116,181 +89,139 @@ budget because an earlier sequence is missing.
 This is object-fetch concurrency, rather than a packet congestion window.
 `MaxPipelineSize` does not count individual segments, bound buffered payload
 bytes, or include the snapshot strategy's separate index and snapshot fetches.
-These scheduling rules are implemented in the SDK and require no forwarder support.
+`SvsALO` schedules these fetches without requiring forwarder changes.
 
-## 5. Fetched, delivered, recoverable, and acknowledged
+## 5. Application checkpoints
 
-These stages have different meanings:
+Use the same saved bytes for `NewCheckpoint` and `SvsAloOpts.InitialState`.
+Start with nil on a fresh installation. The application provides the storage
+callback and decides when a publication is safe to skip after a restart.
 
-```text
-advertised -> requested -> fetched -> delivered -> recoverable by application
-                                                        |
-                                                        v
-                                                Ack updates memory
-                                                        |
-                                                        v
-                                              resume state persisted
+```go
+checkpoint, err := sync.NewCheckpoint(initial, func(w enc.Wire) error {
+    return store.Put(key, w.Join())
+})
+if err != nil {
+    return err
+}
+
+return alo.SubscribePublisher(enc.Name{}, func(pub sync.SvsPub) {
+    if err := processAndStore(pub); err != nil {
+        report(err)
+        return
+    }
+    if err := checkpoint.Mark(pub); err != nil {
+        report(err)
+    }
+})
 ```
 
-The configured object client supplies the fetched result and applies its normal
-validation policy. Delivery order does not change that policy. The SDK does not
-interpret payload contents, external resource requirements, or application
-transaction boundaries.
+For asynchronous processing, retain the original publication and call
+`Mark` when its effects are durable. An application can also persist enough
+information to finish the work later. For example, repo saves a pending
+BlobFetch job before marking the command. A failed download remains a
+separate job across restarts.
 
-Delivery only means the SDK handed a publication to a subscriber. It does not
-mean the application has completed its processing or saved the required data.
+Callers must serialize `Mark` calls on the same checkpoint. The example
+above does this by calling `Mark` directly in the ALO subscriber. If workers
+process publications concurrently, send completed publications to one
+goroutine or guard the entire call with a mutex. The save callback must
+finish before the next call starts and must not reenter `Mark`.
 
-A publication becomes recoverable when the application has durably saved enough
-to resume handling it after restart. This can be its resulting application state
-or a durable copy of the publication awaiting further processing. An update held
-only in an in-memory queue is not recoverable.
+A failed save returns an error. Retry the mark or let a later successful
+save include it. A crash between storing the data and saving the checkpoint
+can cause replay, so handlers should tolerate duplicates.
 
-In explicit Ack mode, the application must establish recoverability before
-calling `pub.Ack()`. If several subscribers receive the same publication, they
-share the publication's Ack coverage. There is no separate acknowledgement
-barrier for each subscriber; the application must coordinate their durable needs.
+### What the helper saves
 
-## 6. The Ack contract
+`pub.State` carries discovery information and the producer cursor. ALO keeps
+live delivery progress in memory. Saving `pub.State` directly would leave
+every remote publication eligible for replay.
 
-For both ordered and unordered explicit-Ack configurations:
+`Mark` merges the highest discovered sequence for each publisher and boot,
+even when processing finishes out of order. It advances coverage only for
+the marked publication or the ranges supplied by a completed snapshot.
+It never updates the running ALO instance.
 
-1. Handle the publication or place enough information in durable application storage.
-2. Call `pub.Ack()` and handle any error.
-3. Persist the resume bytes supplied to `OnStateChange` before the callback returns.
+The saved bytes use `InstanceState`. Applications can treat them as opaque.
 
-While the instance is active, repeated Ack calls for the same coverage are safe.
-Explicit Ack returns an error after the instance stops. Ack is local receive
-bookkeeping: it sends no network acknowledgement, deletes no publisher data,
-and does not itself write storage.
-
-Ack says that the application no longer needs the SDK to retrieve the covered
-publication on restart. This is why simply marking a successful fetch as done
-would be unsafe: a process could exit before the application saves its contents.
-
-`OnStateChange` runs serially with subscriber callbacks and outside the state
-mutex. Notifications can be coalesced. There is no promise of one callback per
-Ack; each callback receives a freshly serialized state. Observing a new highest
-sequence, producing a local publication, and receiving snapshot coverage can
-also schedule it.
-
-In explicit Ack mode, save resume state through `OnStateChange`, including after
-local publishing. Do not independently persist `pub.State` or the state returned
-by `Publish`: either may predate another acknowledgement and overwrite a newer
-checkpoint.
-
-`OnStateChange` has no error return. The application must handle persistence
-failure explicitly instead of treating that state as saved. Notify supervisory
-code or terminate according to the application's failure policy. Do not call
-`Stop()` synchronously from a subscriber or state callback: it needs the event
-loop to receive its stop signal. There is also no implicit final checkpoint flush
-on shutdown; complete required saves before an intentional stop.
-
-### Failure and restart consequences
-
-| Interruption point | Consequence |
+| Field | Meaning |
 | --- | --- |
-| Before application data is saved | Publication remains unacknowledged and can be fetched again |
-| After application data is saved, before Ack | Recovery can repeat application handling |
-| After Ack, before its resume state is saved | Recovery can repeat application handling |
-| After both application data and resume state are saved | Acknowledged coverage can be skipped |
-| Resume state saved before application data is recoverable | Contract violation; restart can skip necessary data |
+| `StateVector` | Highest discovered sequence per publisher and boot |
+| `Received` | Positions the application has marked safe to skip on restart |
 
-Application handling must tolerate duplicates. Explicit Ack provides a recovery
-boundary, not exactly-once effects or an automatic transaction across application
-storage and resume storage.
+For example, suppose SVS knows through 100 and the application has completed
+1–62, 64–79 and 81–100. On restart SVS advertises 100 and ALO requests only
+63 and 80. Marking 63 extends the prefix through 79. Marking 80 extends it
+through 100. The helper merges adjacent and overlapping ranges automatically.
 
-## 7. Persisting several gaps
+The vector advances in storage only when the application saves a checkpoint.
+After a crash, a newer sequence learned since the last saved delivery needs
+a fresh advertisement from a peer.
 
-For each received publisher/boot, explicit Ack persistence records:
+### Local publishing
 
-- A contiguous acknowledged cursor in `InstanceState.StateVector`.
-- The highest observed sequence in `ReceiveProgress.LatestSeqNo`.
-- Inclusive acknowledged ranges above the cursor in `ReceiveProgress.AckedRanges`.
+Save the state returned by `Publish` separately. On startup use
+`initial, err := sync.RestorePublisher(savedCheckpoint, savedPublisher)` before
+creating the helper and ALO. This keeps the higher local sequence for the
+same producer and boot while preserving the application's remote progress.
+A receive-only application can pass its saved checkpoint directly.
 
-Ranges are sorted, merged, and disjoint. A range touching the cursor is folded
-into it. The gaps are represented by the complement of acknowledged coverage,
-rather than by a separate list of failed fetches.
+### Existing checkpoint data
 
-For example:
+Existing field numbers remain unchanged: `StateVector` is `0xc9`, and `Progress`
+uses `0xd6` for `SeqNo` and `0xd8` for ranges. `Received` is a new field at `0xda`.
+Network SVS packets are unchanged. There is no format-version field or legacy
+conversion helper.
 
-```text
-through:       62
-acked ranges:  [64, 79], [81, 100]
-latest:        100
-missing Ack:   63, 80
-```
+An old checkpoint with only the original vector loads that vector as sync
+knowledge. Without a new `Received` field, remote receive coverage is unknown,
+so older publications are fetched and delivered again. The old `Resume` field is
+ignored; its latest high is never mistaken for received coverage. Further highs
+can be rediscovered from peers. The local publisher boot/sequence in the vector
+is retained, avoiding accidental producer-cursor reset. New-format checkpoints
+preserve their supplied receive coverage on subsequent restarts.
 
-A reload can request 63 and 80 without fetching the acknowledged tail again.
-Acknowledging 63 advances the cursor to 79; acknowledging 80 then advances it to
-100 and removes the remaining ranges.
+Repo replays old checkpoints using unordered delivery. It checks local storage
+for immutable publication and history snapshot segments and validates them before
+use. Missing segments are fetched from the network. History index discovery
+still uses the network to find newer snapshots.
 
-An unacknowledged position might be an unfetched publication, a failed fetch,
-a result buffered by ordered delivery, or a delivered publication whose durable
-handling is incomplete. A gap in this record is not by itself a fetch-error report.
+Applications must tolerate replay. In particular, replay-sensitive control
+handlers require their own stale-event checks; transport checkpoint replay does
+not make those handlers idempotent. This conservative replay policy replaces the
+previous legacy-progress migration. Do not downgrade old binaries onto new
+checkpoints: their interpretation of the original vector would be different.
 
-Saving only the contiguous cursor would be simpler, but an early permanent gap
-could cause a large successfully processed tail to be requested on every reload.
-The ranges preserve that successful work. Their size depends on fragmentation:
-an alternating pattern of acknowledged and unacknowledged sequences can still
-require many ranges. The representation is compact for runs, not constant-size.
+## 6. Restart with multiple gaps
 
-The resume extension is local metadata and is not added to SVS network state
-vectors. A lower subsequent advertisement cannot reduce its saved highest
-observed sequence. Producer sequence progress and consumer acknowledgement
-progress are tracked separately. Serialization uses the consumer Ack cursor for
-received streams and the producer sequence cursor for the current local publisher.
-Acknowledging a received publication does not advance the local producer sequence.
+After creating an instance with the application's saved `InitialState`, subscribe
+to the publishers to recover. `SvsALO` requests eligible publications through
+the saved highest sequence without waiting for another advertisement.
+Processed coverage is skipped. All other positions remain eligible for retrieval.
 
-## 8. What happens on restart?
+Retry delays reset on restart. The application must reload its durable work
+queue because `SvsALO` skips publications marked as processed.
+`SvsALO` refetches unprocessed publications that were buffered only in memory,
+so it needs no persistent inbox or saved record of those fetches.
+A tail above the saved highest sequence is rediscovered from later SVS
+advertisements. Normal concurrency, congestion, validation, and snapshot rules
+still apply.
 
-### Explicit Ack in either mode
+| Before restart | Next startup requests in either mode |
+| --- | --- |
+| Saved highest 6 with no processed coverage | 1–6 |
+| Saved no knowledge of 1–6 | Discover 1–6 from a later advertisement, then fetch them |
+| Saved 2–3 and 5–6 as processed, highest 6 | 1 and 4 |
+| Delivered 80 but did not save it as processed | 80 remains eligible for fetching |
+| Saved 80 as processed while 63 remains unfinished | Fetch 63; skip 80 |
 
-The application supplies its saved bytes through `InitialState` and subscribes
-to the publishers it wants to recover. The SDK restores the contiguous cursor,
-acknowledged ranges, and highest observed sequence. Subscription starts eligible
-fetches without requiring another advertisement of that saved highest sequence.
+Request selection follows the same supplied checkpoint in both modes. Delivery
+still differs: ordered mode waits for earlier unfinished positions; unordered
+mode delivers whichever required publications become available. Already
+processed intervals do not create delivery barriers.
 
-Acknowledged ranges are skipped; unacknowledged positions are requested again.
-Previously fetched but unacknowledged payloads are not restored from a persistent
-SDK inbox. Retry delays and in-memory fetch state reset. Ordinary scheduling,
-congestion, and snapshot rules still apply during recovery.
-
-Ordered delivery resumes in sequence order, skipping coverage the application
-has already acknowledged. Unordered delivery exposes available unacknowledged
-publications without waiting for earlier gaps. An app that Acked a durable queue
-must reload and process that queue itself: the SDK intentionally skips its entries.
-
-### Default ordered configuration
-
-With `OnStateChange` unset, the application handles a publication and saves
-`pub.State`. The saved receive cursor is based on
-contiguous fetched progress; `Ack()` does nothing.
-
-If progress through 52 was saved while 53 was missing, later results waiting in
-memory are lost when the process exits. Reload restores 52. This configuration
-does not save the highest observed tail or sparse consumer Ack ranges. A new
-sync advertisement must rediscover that tail before it is fetched again.
-
-### Worked recovery cases
-
-These cases use six ordinary publications and explicit Ack in both modes:
-
-| Before restart | Ordered fetches after restart | Unordered fetches after restart |
-| --- | --- | --- |
-| All delivered; none Acked | 1 through 6 | 1 through 6 |
-| All delivered; only 2, 3, 5, 6 Acked | 1 and 4 | 1 and 4 |
-| Fetches 1 and 4 incomplete; Ack every delivered publication | 1 through 6; ordered delivery exposed none | 1 and 4; the others were delivered and Acked |
-
-The third case needs at least three active slots to leave one slot available
-while two requests remain incomplete. If those two requests instead fail, they
-release their slots during backoff.
-
-In these examples, recovery uses the saved highest sequence without a new sync
-advertisement. The request lists describe the SDK's object-fetch requests;
-satisfying those requests depends on object availability. Application payloads
-and resume state must survive the restart in the application's chosen storage.
-
-## 9. Retries, availability, and stopping
+## 7. Retries, availability, and stopping
 
 Ordinary publication failures use the same exponential backoff in both modes.
 The first delay is between one and two seconds. The next delays grow until the
@@ -298,9 +229,8 @@ nominal ceiling reaches one minute; jitter chooses the upper half of the current
 interval, so the saturated delay is between 30 and 60 seconds.
 
 A retry becoming due does not bypass concurrency or congestion checks. Due
-retries share scheduling opportunities with new publications. A missing position
-is not declared recovered because one object-fetch attempt exhausts its retries.
-The SDK continues to retain the need for that publication and can try again.
+retries share scheduling opportunities with new publications. When an object fetch
+exhausts its retries, `SvsALO` keeps the gap open and schedules another attempt.
 
 Stopping cancels ordinary retry timers and releases blocked sends to `outpipe`.
 Already issued object-client requests are not cancelled; their late callbacks
@@ -314,108 +244,69 @@ Snapshot index and history-object retrieval are controlled by the snapshot
 strategy, including their retry behavior. They are outside the ordinary
 publication scheduler's concurrency count and capped-backoff implementation.
 
-## 10. Snapshots and coverage
+## 8. Snapshots and processing coverage
 
-`SnapshotNull` and `SnapshotNodeHistory` are supported in either delivery mode.
-A nil strategy selects `SnapshotNull`. `SnapshotNodeLatest` is supported in
-ordered mode and is rejected with `Unordered`: it intentionally discards older
-boot history, which conflicts with this unordered recovery contract.
+`SnapshotNull` and `SnapshotNodeHistory` work in both modes. A nil strategy selects
+`SnapshotNull`. `SnapshotNodeLatest` works in ordered mode and is rejected with
+`Unordered`, because it discards older boot history.
 
 Ordered delivery honors the strategy's snapshot blocking. Unordered delivery can
 fetch and deliver ordinary publications while a history snapshot or its index is
-pending. The snapshot strategy still manages its own requests and state changes.
+pending. Strategy-specific snapshot requests remain outside the ordinary fetch
+budget.
 
-In explicit Ack mode, receiving a snapshot does not automatically acknowledge it.
-Its Ack covers the new sequence range supplied by that snapshot. The application
-must durably preserve the supplied snapshot or a sufficient resulting state
-before calling Ack. Earlier separately delivered but unacknowledged publications
-retain their own Ack obligations. This also applies to compressed history whose
-entries represent multiple original publications.
+A snapshot publication includes `Coverage`, a list of inclusive `SvsPubRange`
+intervals newly supplied by the snapshot. Each interval identifies a publisher,
+boot, first sequence, and last sequence. The app records those intervals only
+after all required snapshot content is recoverable. An ordinary publication
+instead identifies its single sequence through `Publisher`, `BootTime`, and
+`SeqNum`.
 
-A supported snapshot strategy can establish coverage for missing ordinary
-publications. This is distinct from assuming that any newer application state
-covers every transport gap. Application state outside a supported coverage
-contract cannot by itself retire missing transport history.
+Call `Mark` on the original snapshot once all required entries are durable.
+A snapshot covering 11 through 20 leaves earlier unfinished work through 10
+eligible for replay.
+Compressed snapshots can contain multiple entries; completing one entry does not
+establish completion of their entire enclosing snapshot.
 
-Snapshot replacement and discarded older boots remain part of the chosen
-strategy's semantics. Ordered delivery alone does not promise retention of all
-past boots when the application selects a replacement strategy.
+A supported snapshot strategy may establish coverage for missing ordinary
+publications. An arbitrary newer application state does not by itself establish
+that a missing transport publication can be skipped. Replacement of older boots
+remains part of the selected strategy's semantics.
 
-## 11. Buffering, callbacks, and synchronization
+## 9. Buffering and synchronization
 
-The bounded `outpipe` is a channel of 256 publications. Sends occur outside
-the main state mutex so a subscriber can Ack or publish without deadlocking a
-sender waiting for channel space. A separate send mutex preserves batch order.
-The state mutex protects concurrent fetch completions, retry timers, application
-Ack calls, and serialization; serialized subscriber callbacks do not eliminate
-those other sources of concurrency, including on WebAssembly event callbacks.
+The bounded `outpipe` remains a channel of 256 publications. Sends occur outside
+the main state mutex so callbacks can publish without deadlocking a sender
+waiting for channel space. A separate send mutex preserves batch order. Fetch
+completions and retry timers can run concurrently; serialized subscriber calls
+do not eliminate the need to protect transport state.
 
-A full `outpipe` applies backpressure. Slow callbacks can delay other subscribers
-and resume-state persistence. A subscriber must not block waiting for a future
-publication delivered through that same event loop. It can hand work to an
-application worker, but should Ack only after that work becomes recoverable.
+A full channel applies backpressure. Slow callbacks delay later subscriber calls
+and other event-loop activity. A callback must not wait for a future publication
+that needs that same event loop to be delivered. It may hand processing to a
+worker, with durable completion tracked by the application.
 
-The channel bound and fetch limit are not a bound on total memory. Ordered mode
-can accumulate many completed payloads behind an early gap. Unordered mode can
-accumulate fetch bookkeeping above a gap or pending work queued by a consumer.
-There is no separate pending-data budget or automatic discard policy. Consumers
-must account for retained payloads and unfinished work when sizing memory.
+Neither the channel nor the fetch limit bounds total memory. Ordered delivery
+can accumulate completed payloads behind a gap. Unordered delivery can retain
+fetch bookkeeping above a gap, and consumers can queue unfinished work. There is
+no additional pending-byte budget or automatic discard policy.
 
-## 12. Selecting a delivery mode
+## 10. Choosing a mode and implementation boundaries
 
-Choose the mode according to the callback-order contract the consumer needs:
+Use ordered delivery when later publications must wait for earlier publisher/boot
+sequences. Use unordered delivery when available publications can be useful
+before all history arrives. Neither choice supplies application dependency
+tracking, ordering across publishers, atomic visibility, or exactly-once effects.
 
-| Consumer requirement | Configuration |
-| --- | --- |
-| Withhold later publications until earlier sequences are covered | Ordered |
-| Deliver available publications without waiting for earlier sequences | Unordered |
-| Persist acknowledged progress independently of delivery order | Explicit Ack with either mode |
-| Use `pub.State` persistence without explicit Ack | Default ordered configuration |
+The same checkpoint helper works with either mode.
+The application owns storage and decides when processing is complete.
+`SvsALO` reads the checkpoint at startup. It needs neither a live completion
+API nor a persistent inbox.
 
-The library treats publication contents as opaque. It cannot determine whether
-processing one publication requires another, whether referenced resources are
-available, or whether application state is consistent. Ordered delivery provides
-publisher/boot sequence order; it adds no ordering across publishers, transaction
-atomicity, or application-level dependency tracking.
+Implementation references:
 
-Unordered consumers must accept callbacks without a publisher/boot sequence-order
-guarantee. The library does not supply a second ordering or staging layer after
-those callbacks. Any further scheduling, buffering, processing, and visibility
-rules belong to the consumer's protocol.
-
-Ack has the same durable-handling contract regardless of these processing rules.
-The consumer may acknowledge after saving either its processing result or enough
-data to recover unfinished work. It must then restore that durable work itself,
-since the SDK skips acknowledged coverage on restart.
-
-## 13. Design rationale and limits
-
-Ordered delivery is the default so consumers can rely on publisher/boot sequence
-order without additional configuration. Unordered delivery is explicit because
-it changes that callback-order contract.
-
-Application persistence and receive progress are separate for several reasons:
-
-- Automatically acknowledging fetched bytes could lose work before application persistence.
-- Saving only a contiguous cursor would repeat successful tail fetches after an early gap.
-- A persistent SDK inbox would require payload storage, replay, cleanup, and storage-backend contracts.
-- Waiting for an entire gap before exposing later publications would retain the delivery stall.
-
-The application owns durable handling; the SDK resume record tracks acknowledged
-coverage and the highest observed sequence. The SDK supplies no persistent inbox,
-per-subscriber Ack barrier, exactly-once processing guarantee, or automatic
-retirement of permanently missing history.
-
-Snapshot fetching has its own strategy-specific policy. Fetch concurrency limits
-do not bound total pending memory. Coverage of missing history comes from the
-selected snapshot strategy or explicit publication acknowledgement, not from an
-arbitrary newer application checkpoint. A missing Ack records incomplete durable
-receive progress; it does not identify a particular fetch or processing error.
-
-## 14. Implementation references
-
-- [Options and event loop](../std/sync/svs_alo.go): mode selection, serialized callbacks, shutdown.
-- [Fetching and delivery](../std/sync/svs_alo_data.go): active-request accounting, fairness, retry, ordered buffering, and snapshot handoff.
-- [Acknowledgement](../std/sync/svs_alo_ack.go): range merging, cursor advancement, and application Ack hooks.
-- [Resume serialization](../std/sync/svs_alo_initial_state.go): producer/consumer cursor selection and restore validation.
-- [Local state schema](../std/ndn/svs_ps/definitions.go): `ReceiveProgress` and `SeqNoRange`.
+- [Options and event loop](../std/sync/svs_alo.go).
+- [Fetching, delivery, retries, processed ranges, and snapshots](../std/sync/svs_alo_data.go).
+- [Checkpoint helper](../std/sync/svs_checkpoint.go).
+- [Initial state and validation](../std/sync/svs_alo_initial_state.go).
+- [Publication metadata](../std/sync/svs_pub.go).
