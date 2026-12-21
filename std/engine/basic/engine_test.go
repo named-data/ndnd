@@ -278,6 +278,7 @@ func TestRoute(t *testing.T) {
 				args.Interest.Name(),
 				&ndn.DataConfig{
 					ContentType: optional.Some(ndn.ContentTypeBlob),
+					SigTime:     optional.Some(time.Millisecond),
 				},
 				enc.Wire{[]byte("test")},
 				sig.NewTestSigner(enc.Name{}, 0))
@@ -291,8 +292,8 @@ func TestRoute(t *testing.T) {
 		require.Equal(t, 1, hitCnt)
 		buf := tu.NoErr(face.Consume())
 		require.Equal(t, enc.Buffer(
-			"\x06\x22\x07\x10\x08\x03not\x08\timportant\x14\x03\x18\x01\x00\x15\x04test"+
-				"\x16\x03\x1b\x01\xc8",
+			"\x06\x25\x07\x10\x08\x03not\x08\timportant\x14\x03\x18\x01\x00\x15\x04test"+
+				"\x16\x06\x1b\x01\xc8\x28\x01\x01",
 		), buf)
 	})
 }
@@ -309,6 +310,7 @@ func TestPitToken(t *testing.T) {
 				args.Interest.Name(),
 				&ndn.DataConfig{
 					ContentType: optional.Some(ndn.ContentTypeBlob),
+					SigTime:     optional.Some(time.Millisecond),
 				},
 				enc.Wire{[]byte("test")},
 				sig.NewTestSigner(enc.Name{}, 0))
@@ -324,9 +326,9 @@ func TestPitToken(t *testing.T) {
 		))
 		buf := tu.NoErr(face.Consume())
 		require.Equal(t, enc.Buffer(
-			"\x64\x2c\x62\x04\x01\x02\x03\x04\x50\x24"+
-				"\x06\x22\x07\x10\x08\x03not\x08\timportant\x14\x03\x18\x01\x00\x15\x04test"+
-				"\x16\x03\x1b\x01\xc8",
+			"\x64\x2f\x62\x04\x01\x02\x03\x04\x50\x27"+
+				"\x06\x25\x07\x10\x08\x03not\x08\timportant\x14\x03\x18\x01\x00\x15\x04test"+
+				"\x16\x06\x1b\x01\xc8\x28\x01\x01",
 		), buf)
 	})
 }

@@ -49,7 +49,12 @@ func Produce(args ndn.ProduceArgs, store ndn.Store, signer ndn.Signer) (enc.Name
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Commit()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
 	var seg uint64
 	for seg = 0; seg <= lastSeg; seg++ {
@@ -110,6 +115,10 @@ func Produce(args ndn.ProduceArgs, store ndn.Store, signer ndn.Signer) (enc.Name
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	committed = true
 	return args.Name, nil
 }
 

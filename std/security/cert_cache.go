@@ -1,6 +1,7 @@
 package security
 
 import (
+	"bytes"
 	"sync"
 	"time"
 
@@ -26,6 +27,11 @@ type CertListCache struct {
 	cache sync.Map
 }
 
+type certListCacheEntry struct {
+	data ndn.Data
+	wire enc.Wire
+}
+
 // NewCertListCache creates a new CertListCache.
 func NewCertListCache() *CertListCache {
 	return &CertListCache{}
@@ -34,27 +40,47 @@ func NewCertListCache() *CertListCache {
 // Get returns a cached CertList for the given prefix or full name.
 func (clc *CertListCache) Get(prefix enc.Name) (ndn.Data, bool) {
 	if v, ok := clc.cache.Load(prefix.TlvStr()); ok {
-		if data, ok := v.(ndn.Data); ok {
-			return data, true
+		if entry, ok := v.(certListCacheEntry); ok {
+			return entry.data, true
 		}
 	}
 	return nil, false
 }
 
-// Put stores a CertList, preferring newer versions.
+// Put stores a parsed CertList, preferring newer versions. TrustConfig needs
+// its original signed wire before using a cached list for authorization.
 func (clc *CertListCache) Put(anchorKeyName enc.Name, data ndn.Data) {
+	clc.putWire(anchorKeyName, data, nil)
+}
+
+func (clc *CertListCache) getWire(prefix enc.Name) (enc.Wire, bool) {
+	if v, ok := clc.cache.Load(prefix.TlvStr()); ok {
+		if entry, ok := v.(certListCacheEntry); ok && len(entry.wire) > 0 {
+			return enc.Wire{bytes.Clone(entry.wire.Join())}, true
+		}
+	}
+	return nil, false
+}
+
+func (clc *CertListCache) putWire(anchorKeyName enc.Name, data ndn.Data, wire enc.Wire) {
 	prefix, err := CertListPrefix(anchorKeyName)
 	if err != nil {
 		return
 	}
 	key := prefix.TlvStr()
 	if v, ok := clc.cache.Load(key); ok {
-		if old, ok := v.(ndn.Data); ok && !isCertListNewer(old, data) {
-			return
+		if old, ok := v.(certListCacheEntry); ok && !isCertListNewer(old.data, data) {
+			if !old.data.Name().Equal(data.Name()) || len(old.wire) > 0 || len(wire) == 0 {
+				return
+			}
 		}
 	}
-	clc.cache.Store(key, data)
-	clc.cache.Store(data.Name().TlvStr(), data)
+	entry := certListCacheEntry{data: data}
+	if len(wire) > 0 {
+		entry.wire = enc.Wire{bytes.Clone(wire.Join())}
+	}
+	clc.cache.Store(key, entry)
+	clc.cache.Store(data.Name().TlvStr(), entry)
 }
 
 func isCertListNewer(old, new ndn.Data) bool {
@@ -73,7 +99,7 @@ func (cc *CertCache) Get(name enc.Name) (ndn.Data, bool) {
 	str := name.TlvStr()
 	if v, ok := cc.cache.Load(str); ok {
 		entry := v.(certCacheEntry)
-		if entry.expiry.Add(5 * time.Minute).After(time.Now()) {
+		if entry.expiry.After(time.Now().Add(5 * time.Minute)) {
 			return entry.data, true
 		} else {
 			cc.cache.Delete(str)

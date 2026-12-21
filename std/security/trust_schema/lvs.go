@@ -244,9 +244,15 @@ func (s *LvsSchema) Suggest(pkt enc.Name, keychain ndn.KeyChain) ndn.Signer {
 							continue
 						}
 
-						_, notAfter := certData.Signature().Validity()
+						if certData.Signature() == nil {
+							continue
+						}
+						notBefore, notAfter := certData.Signature().Validity()
+						if val, ok := notBefore.Get(); !ok || val.After(time.Now()) {
+							continue
+						}
 						if val, ok := notAfter.Get(); ok && val.After(time.Now()) {
-							return sig.WithKeyLocator(key.Signer(), cert[:len(cert)-1]) // remove version
+							return sig.WithKeyLocator(key.Signer(), certData.Name())
 						}
 					}
 				}

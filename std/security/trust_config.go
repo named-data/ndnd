@@ -2,7 +2,6 @@ package security
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 	"sync"
 
@@ -23,10 +22,14 @@ type TrustConfig struct {
 	mutex sync.RWMutex
 	// keychain is the keychain.
 	keychain ndn.KeyChain
+	// revocations is separate from certificate and private-key storage.
+	revocations RevocationStore
 	// schema is the trust schema.
 	schema ndn.TrustSchema
 	// roots are the full names of the trust anchors.
 	roots []enc.Name
+	// learnedRoots were authorized through CertLists, not explicitly trusted.
+	learnedRoots []enc.Name
 
 	// certCache is the certificate memcache.
 	// Everything in here is validated, fresh and passes the schema.
@@ -91,71 +94,100 @@ func (tc *TrustConfig) String() string {
 // Suggest suggests a signer for a given name.
 func (tc *TrustConfig) Suggest(name enc.Name) ndn.Signer {
 	tc.mutex.RLock()
-	defer tc.mutex.RUnlock()
 
-	return tc.schema.Suggest(name, tc.keychain)
+	keychain := tc.keychain
+	store := keychain.Store()
+	if tc.revocations != nil {
+		keychain = &revocationKeyChain{
+			KeyChain: keychain,
+			store:    &revocationSigningStore{Store: keychain.Store(), revocations: tc.revocations},
+		}
+	}
+	suggested := tc.schema.Suggest(name, keychain)
+	checkRevocations := tc.revocations != nil
+	tc.mutex.RUnlock()
+	if suggested == nil || !checkRevocations {
+		return suggested
+	}
+	locator := suggested.KeyLocator()
+	if len(locator) == 0 {
+		return nil
+	}
+	wire, err := keychain.Store().Get(locator, !locator.At(-1).IsVersion())
+	if err != nil || len(wire) == 0 {
+		return nil
+	}
+	cert, covered, err := spec.Spec{}.ReadData(enc.NewBufferView(wire))
+	if err != nil || CertIsExpired(cert) {
+		return nil
+	}
+	// Sign only with a locally verifiable chain. Retained certificates may
+	// outlive their issuer's authority, including after another instance
+	// inserts a revocation. This check never fetches from the network.
+	valid := false
+	tc.Validate(TrustConfigValidateArgs{
+		Data: cert, DataSigCov: covered,
+		Fetch: func(name enc.Name, config *ndn.InterestConfig, callback ndn.ExpressCallbackFunc) {
+			wire, err := store.Get(name, config.CanBePrefix && !name.At(-1).IsVersion())
+			if err != nil || len(wire) == 0 {
+				if err == nil {
+					err = fmt.Errorf("signing chain certificate is not retained locally: %s", name)
+				}
+				callback(ndn.ExpressCallbackArgs{Result: ndn.InterestResultError, Error: err})
+				return
+			}
+			data, covered, err := spec.Spec{}.ReadData(enc.NewBufferView(wire))
+			if err == nil && !name.IsPrefix(data.Name()) {
+				err = fmt.Errorf("signing chain storage name mismatch: %s", name)
+			}
+			callback(ndn.ExpressCallbackArgs{
+				Result: ndn.InterestResultData, Data: data, SigCovered: covered,
+				RawData: enc.Wire{wire}, IsLocal: true, Error: err,
+			})
+		},
+		Callback: func(accepted bool, err error) { valid = accepted && err == nil },
+	})
+	if !valid {
+		return nil
+	}
+	return signer.WithKeyLocator(suggested, cert.Name())
 }
 
-// InsertRevoke stores a revocation record Data packet.
-func (tc *TrustConfig) InsertRevoke(wire enc.Wire) error {
-	if len(wire) == 0 {
-		return fmt.Errorf("revocation record wire is empty")
-	}
-
-	data, _, err := spec.Spec{}.ReadData(enc.NewWireView(wire))
-	if err != nil {
-		return fmt.Errorf("failed to parse revocation record: %w", err)
-	}
-	if !isRevocationRecordName(data.Name()) {
-		return fmt.Errorf("not a revocation record name: %s", data.Name())
-	}
-	record, err := revocationtlv.ParseRevocationRecord(enc.NewWireView(data.Content()), false)
-	if err != nil {
-		return fmt.Errorf("failed to parse revocation record content: %w", err)
-	}
-	if len(record.PublicKeyHash) != sha256.Size {
-		return fmt.Errorf("invalid revocation public-key hash length: %d", len(record.PublicKeyHash))
-	}
-
+// SetRevocationStore configures local revocation enforcement. Configure it
+// before starting clients. Without a store, revocation checking is disabled.
+func (tc *TrustConfig) SetRevocationStore(store RevocationStore) {
 	tc.mutex.Lock()
 	defer tc.mutex.Unlock()
-	if current, _ := tc.keychain.Store().Get(data.Name(), false); len(current) > 0 {
-		if bytes.Equal(current, wire.Join()) {
-			return nil
-		}
-		return fmt.Errorf("conflicting revocation record already stored: %s", data.Name())
-	}
-	// HACK: revocation records live in keychain.Store() until we have a dedicated store.
-	return tc.keychain.Store().Put(data.Name(), wire.Join())
+	tc.revocations = store
 }
 
-// CheckRevoke returns the stored revocation record for cert. A nil record
-// means the certificate has no locally stored revocation.
+func (tc *TrustConfig) revocationStore() RevocationStore {
+	tc.mutex.RLock()
+	defer tc.mutex.RUnlock()
+	return tc.revocations
+}
+
+// InsertRevoke persists a record that the caller has authenticated and authorized.
+// It does not validate signatures or application-specific publisher authority.
+func (tc *TrustConfig) InsertRevoke(wire enc.Wire) error {
+	store := tc.revocationStore()
+	if store == nil {
+		return fmt.Errorf("revocation store is not configured")
+	}
+	_, err := store.Insert(wire)
+	return err
+}
+
+// CheckRevoke returns the effective revocation for the exact certificate.
 func (tc *TrustConfig) CheckRevoke(cert ndn.Data) (*revocationtlv.RevocationRecord, error) {
 	if cert == nil {
 		return nil, fmt.Errorf("certificate is nil")
 	}
-	recordName, ok := revocationRecordName(cert)
-	if !ok {
-		return nil, fmt.Errorf("invalid certificate name: %s", cert.Name())
-	}
-
-	tc.mutex.RLock()
-	wire, err := tc.keychain.Store().Get(recordName, false)
-	tc.mutex.RUnlock()
-	if err != nil || len(wire) == 0 {
+	store := tc.revocationStore()
+	if store == nil {
 		return nil, nil
 	}
-
-	data, _, err := spec.Spec{}.ReadData(enc.NewBufferView(wire))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse stored revocation record: %w", err)
-	}
-	record, err := revocationtlv.ParseRevocationRecord(enc.NewWireView(data.Content()), false)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse stored revocation content: %w", err)
-	}
-	return record, nil
+	return store.Check(cert)
 }
 
 // SetSchema atomically replaces the trust schema.
@@ -184,7 +216,7 @@ type TrustConfigValidateArgs struct {
 	Callback func(bool, error)
 	// OverrideName is an override for the data name (advanced usage).
 	OverrideName enc.Name
-	// ignore ValidityPeriod in the valication chain
+	// ignore ValidityPeriod in the validation chain
 	IgnoreValidity optional.Optional[bool]
 	// origDataName is the original data name being verified.
 	origDataName enc.Name
@@ -204,6 +236,10 @@ type TrustConfigValidateArgs struct {
 
 	// depth is the maximum depth of the validation chain.
 	depth int
+
+	// UseSignatureTime checks each signature against its signer's validity at
+	// the packet's signed timestamp. IgnoreValidity overrides this check.
+	UseSignatureTime optional.Optional[bool]
 }
 
 // Validate validates a Data packet using a fetch API.
@@ -243,7 +279,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 	// Bail if the data is a cert and is not fresh
 	if t, ok := args.Data.ContentType().Get(); ok && t == ndn.ContentTypeKey {
 		if !isRevocationRecordName(args.Data.Name()) &&
-			!args.IgnoreValidity.GetOr(false) && CertIsExpired(args.Data) {
+			!args.UseSignatureTime.GetOr(false) && CertIsExpired(args.Data) &&
+			!args.IgnoreValidity.GetOr(false) {
 			args.Callback(false, fmt.Errorf("certificate is expired: %s", args.Data.Name()))
 			return
 		}
@@ -277,6 +314,17 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			return
 		}
 
+		if !args.IgnoreValidity.GetOr(false) {
+			if args.UseSignatureTime.GetOr(false) && !ValidateSigTime(args.Data, args.cert) {
+				args.Callback(false, fmt.Errorf("data not signed during validity period: %s", args.cert.Name()))
+				return
+			}
+			if !args.UseSignatureTime.GetOr(false) && CertIsExpired(args.cert) {
+				args.Callback(false, fmt.Errorf("signing certificate is expired: %s", args.cert.Name()))
+				return
+			}
+		}
+
 		// Check schema if the key is allowed
 		if args.crossSchemaIsValid {
 			// continue
@@ -301,6 +349,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 				IgnoreValidity: args.IgnoreValidity,
 				cert:           args.cert,
 				depth:          args.depth,
+
+				UseSignatureTime: args.UseSignatureTime,
 			})
 			return
 		} else {
@@ -374,6 +424,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 
 			crossSchemaIsValid: false,
 
+			UseSignatureTime: args.UseSignatureTime,
+
 			depth: args.depth,
 		})
 		return
@@ -399,13 +451,35 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			return
 		}
 
-		// The cache always checks the expiry of the cert
-		args.cert = cachedCert
-		args.certIsValid = true
+		if tc.revocationStore() == nil || tc.isExplicitAnchorCert(cachedCert.Name()) {
+			args.cert = cachedCert
+			args.certIsValid = true
+			tc.Validate(args)
+			return
+		}
 
-		// Continue validation with cached cert
-		tc.Validate(args)
-		return
+		// A cached descendant is not proof that its issuers remain authorized.
+		// Read its exact signed wire and revalidate the chain against the shared
+		// revocation store, including records inserted by another TrustConfig.
+		wire, err := tc.keychain.Store().Get(cachedCert.Name(), false)
+		if err != nil {
+			args.Callback(false, fmt.Errorf("read cached certificate: %w", err))
+			return
+		}
+		if len(wire) > 0 {
+			cert, sigCov, err := spec.Spec{}.ReadData(enc.NewBufferView(wire))
+			if err != nil || !cert.Name().Equal(cachedCert.Name()) {
+				args.Callback(false, fmt.Errorf("invalid cached certificate wire: %s", cachedCert.Name()))
+				return
+			}
+			args.cert = cert
+			args.certSigCov = sigCov
+			tc.Validate(args)
+			return
+		}
+		// A previous best-effort certificate write may have failed. Recover the
+		// same certificate, not a different version under its key prefix.
+		keyLocator = cachedCert.Name()
 	}
 
 	// Attach forwarding hint if needed
@@ -415,7 +489,6 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 	}
 
 	// Cert not found, attempt to fetch from network.
-	// TODO(revocation): fetch REVOKE record by Interest when not in keychain.Store().
 	fetchCfg := &ndn.InterestConfig{
 		CanBePrefix:    true,
 		MustBeFresh:    true,
@@ -447,8 +520,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			return
 		}
 
-		// Bail if the fetched cert is not fresh
-		if !args.IgnoreValidity.GetOr(false) && CertIsExpired(res.Data) {
+		// Bail if the fetched cert is not fresh and not using signature time flow
+		if !args.UseSignatureTime.GetOr(false) && CertIsExpired(res.Data) && !args.IgnoreValidity.GetOr(false) {
 			args.Callback(false, fmt.Errorf("certificate is expired: %s", res.Data.Name()))
 			return
 		}
@@ -486,9 +559,19 @@ func (tc *TrustConfig) validateCrossSchema(args TrustConfigValidateArgs) {
 	}
 
 	// Check validity period of the cross schema
-	if !args.IgnoreValidity.GetOr(false) && CertIsExpired(crossData) {
-		args.Callback(false, fmt.Errorf("cross schema is expired: %s", crossData.Name()))
-		return
+	if !args.IgnoreValidity.GetOr(false) {
+		if args.UseSignatureTime.GetOr(false) {
+			// Cross schema was valid at signature time
+			if !ValidateSigTime(args.Data, crossData) {
+				args.Callback(false, fmt.Errorf("cross schema signature time invalid: %s", crossData.Name()))
+				return
+			}
+		} else {
+			if CertIsExpired(crossData) {
+				args.Callback(false, fmt.Errorf("cross schema is expired: %s", crossData.Name()))
+				return
+			}
+		}
 	}
 
 	// Parse the cross schema content
@@ -520,12 +603,19 @@ func (tc *TrustConfig) validateCrossSchema(args TrustConfigValidateArgs) {
 		IgnoreValidity: args.IgnoreValidity,
 
 		depth: args.depth,
+
+		UseSignatureTime: args.UseSignatureTime,
 	})
 }
 
 func (tc *TrustConfig) handleSelfSignedCert(args TrustConfigValidateArgs, keyLocator enc.Name) {
 	if len(args.DataSigCov) == 0 {
 		args.Callback(false, fmt.Errorf("cert sig covered is nil: %s", args.Data.Name()))
+		return
+	}
+
+	if args.UseSignatureTime.GetOr(false) && !args.IgnoreValidity.GetOr(false) && !ValidateSigTime(args.Data, args.Data) {
+		args.Callback(false, fmt.Errorf("self-signed certificate signature time is outside its validity period: %s", args.Data.Name()))
 		return
 	}
 
@@ -546,7 +636,12 @@ func (tc *TrustConfig) handleSelfSignedCert(args TrustConfigValidateArgs, keyLoc
 	}
 
 	// If already a trust anchor
-	if tc.isTrustedAnchorKey(anchorKeyName) {
+	trusted, err := tc.isTrustedAnchorCert(anchorKeyName, args.Data)
+	if err != nil {
+		args.Callback(false, err)
+		return
+	}
+	if trusted {
 		args.Callback(true, nil)
 		return
 	}
@@ -564,6 +659,10 @@ func (tc *TrustConfig) handleSelfSignedCert(args TrustConfigValidateArgs, keyLoc
 
 // PromoteAnchor installs a validated trust anchor into caches and keychain.
 func (tc *TrustConfig) PromoteAnchor(cert ndn.Data, raw enc.Wire) {
+	tc.promoteAnchor(cert, raw, true)
+}
+
+func (tc *TrustConfig) promoteAnchor(cert ndn.Data, raw enc.Wire, explicit bool) {
 	if cert == nil {
 		return
 	}
@@ -579,78 +678,78 @@ func (tc *TrustConfig) PromoteAnchor(cert ndn.Data, raw enc.Wire) {
 
 	tc.mutex.Lock()
 	defer tc.mutex.Unlock()
-	for _, root := range tc.roots {
+	roots := &tc.learnedRoots
+	if explicit {
+		roots = &tc.roots
+	}
+	for _, root := range *roots {
 		if root.Equal(name) {
 			return
 		}
 	}
-	tc.roots = append(tc.roots, name)
+	*roots = append(*roots, name)
+}
+
+func (tc *TrustConfig) isExplicitAnchorCert(name enc.Name) bool {
+	tc.mutex.RLock()
+	defer tc.mutex.RUnlock()
+	for _, root := range tc.roots {
+		if stripImplicitDigest(root).Equal(name) {
+			return true
+		}
+	}
+	return false
 }
 
 func (tc *TrustConfig) rejectIfRevokedCert(cert ndn.Data, callback func(bool, error)) bool {
-	if cert == nil {
+	if cert == nil || isRevocationRecordName(cert.Name()) {
 		return false
 	}
-
-	recordName, ok := revocationRecordName(cert)
-	if !ok {
-		return false
+	record, err := tc.CheckRevoke(cert)
+	if err != nil {
+		callback(false, fmt.Errorf("check certificate revocation: %w", err))
+		return true
 	}
-
-	wire, _ := tc.keychain.Store().Get(recordName, false)
-	if len(wire) == 0 {
-		return false
-	}
-	// A cert signed before the record's notBefore was issued before the
-	// revocation took effect, so we accept it as still valid.
-	if preRevocationCert(cert, enc.Wire{wire}) {
+	if record == nil {
 		return false
 	}
 	callback(false, fmt.Errorf("certificate is revoked: %s", cert.Name()))
 	return true
 }
 
-// preRevocationCert returns true if the cert was signed before the
-// installed record's NotBefore timestamp, in which case the cert predates
-// the revocation and is still valid.
-func preRevocationCert(cert ndn.Data, recordWire enc.Wire) bool {
-	sig := cert.Signature()
-	if sig == nil {
-		return false
-	}
-	sigTime := sig.SigTime()
-	if sigTime == nil {
-		return false
-	}
-
-	data, _, err := spec.Spec{}.ReadData(enc.NewWireView(recordWire))
-	if err != nil {
-		return false
-	}
-	record, err := revocationtlv.ParseRevocationRecord(enc.NewWireView(data.Content()), false)
-	if err != nil || record == nil {
-		return false
-	}
-	nb, ok := record.NotBefore.Get()
-	if !ok {
-		return false
-	}
-	return sigTime.UnixMilli() < int64(nb)
-}
-
-func (tc *TrustConfig) isTrustedAnchorKey(keyLocator enc.Name) bool {
+func (tc *TrustConfig) isTrustedAnchorCert(keyLocator enc.Name, cert ndn.Data) (bool, error) {
 	tc.mutex.RLock()
-	defer tc.mutex.RUnlock()
+	roots := append([]enc.Name(nil), tc.roots...)
+	if tc.revocations == nil {
+		roots = append(roots, tc.learnedRoots...)
+	}
+	store := tc.keychain.Store()
+	tc.mutex.RUnlock()
 	keyName, err := KeyNameFromLocator(keyLocator)
 	if err != nil {
-		return false
+		return false, err
 	}
-	for _, root := range tc.roots {
-		if keyName.IsPrefix(root) {
-			return true
+	for _, root := range roots {
+		rootKey, err := GetKeyNameFromCertName(root)
+		if err != nil || !keyName.Equal(rootKey) {
+			continue
+		}
+		wire, err := store.Get(root, false)
+		if err != nil {
+			return false, fmt.Errorf("read trusted anchor %s: %w", root, err)
+		}
+		if len(wire) == 0 {
+			return false, fmt.Errorf("trusted anchor evidence is missing: %s", root)
+		}
+		pinned, _, err := spec.Spec{}.ReadData(enc.NewBufferView(wire))
+		if err != nil || !pinned.Name().Equal(stripImplicitDigest(root)) {
+			return false, fmt.Errorf("invalid trusted anchor evidence: %s", root)
+		}
+		if bytes.Equal(pinned.Content().Join(), cert.Content().Join()) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 type certListArgs struct {
@@ -660,6 +759,7 @@ type certListArgs struct {
 	anchorKey    enc.Name
 	visitedLists map[string]struct{}
 	visitedCerts map[string]struct{}
+	lastError    error
 }
 
 func (tc *TrustConfig) exploreCertList(args certListArgs, prefix enc.Name) {
@@ -670,8 +770,13 @@ func (tc *TrustConfig) exploreCertList(args certListArgs, prefix enc.Name) {
 	}
 	args.visitedLists[key] = struct{}{}
 
-	if cached, ok := tc.certListCache.Get(prefix); ok {
-		tc.processCertList(args, cached, nil, nil)
+	if wire, ok := tc.certListCache.getWire(prefix); ok {
+		cached, covered, err := spec.Spec{}.ReadData(enc.NewWireView(wire))
+		if err != nil {
+			args.args.Callback(false, fmt.Errorf("parse cached CertList: %w", err))
+			return
+		}
+		tc.processCertList(args, cached, covered, wire, false)
 		return
 	}
 
@@ -694,12 +799,11 @@ func (tc *TrustConfig) exploreCertList(args certListArgs, prefix enc.Name) {
 			return
 		}
 
-		raw := utils.If(!res.IsLocal, res.RawData, nil)
-		tc.processCertList(args, res.Data, res.SigCovered, raw)
+		tc.processCertList(args, res.Data, res.SigCovered, res.RawData, !res.IsLocal)
 	})
 }
 
-func (tc *TrustConfig) processCertList(args certListArgs, listData ndn.Data, listSigCov enc.Wire, raw enc.Wire) {
+func (tc *TrustConfig) processCertList(args certListArgs, listData ndn.Data, listSigCov enc.Wire, raw enc.Wire, persist bool) {
 	if listData == nil {
 		args.args.Callback(false, fmt.Errorf("certlist missing"))
 		return
@@ -708,21 +812,27 @@ func (tc *TrustConfig) processCertList(args certListArgs, listData ndn.Data, lis
 		args.args.Callback(false, fmt.Errorf("certlist invalid"))
 		return
 	}
-	if listSigCov != nil {
-		valid, err := signer.ValidateData(listData, listSigCov, args.anchorCert)
-		if !valid || err != nil {
-			args.args.Callback(false, fmt.Errorf("certlist invalid"))
-			return
-		}
-		tc.certListCache.Put(args.anchorKey, listData)
+	if args.args.UseSignatureTime.GetOr(false) && !args.args.IgnoreValidity.GetOr(false) && !ValidateSigTime(listData, args.anchorCert) {
+		args.args.Callback(false, fmt.Errorf("CertList signature time is outside anchor validity: %s", listData.Name()))
+		return
 	}
+	if len(listSigCov) == 0 {
+		args.args.Callback(false, fmt.Errorf("CertList signature-covered wire is missing"))
+		return
+	}
+	valid, err := signer.ValidateData(listData, listSigCov, args.anchorCert)
+	if !valid || err != nil {
+		args.args.Callback(false, fmt.Errorf("certlist invalid: signature verification failed for anchor %s", args.anchorCert.Name()))
+		return
+	}
+	tc.certListCache.putWire(args.anchorKey, listData, raw)
 
 	names, err := DecodeCertList(listData.Content())
 	if err != nil {
 		args.args.Callback(false, fmt.Errorf("certlist invalid: %w", err))
 		return
 	}
-	if len(raw) > 0 {
+	if persist && len(raw) > 0 {
 		if err := tc.keychain.Store().Put(listData.Name(), raw.Join()); err != nil {
 			log.Warn(tc, "Failed to store CertList", "name", listData.Name(), "err", err)
 		}
@@ -732,13 +842,19 @@ func (tc *TrustConfig) processCertList(args certListArgs, listData ndn.Data, lis
 
 func (tc *TrustConfig) tryListedCerts(args certListArgs, names []enc.Name, idx int) {
 	if idx >= len(names) {
-		args.args.Callback(false, fmt.Errorf("no chain to trusted anchor %s (tried %d certs from CertList)", args.anchorKey, len(names)))
+		err := fmt.Errorf("no chain to trusted anchor %s (tried %d certs from CertList)", args.anchorKey, len(names))
+		if args.lastError != nil {
+			err = fmt.Errorf("%w: %w", err, args.lastError)
+		}
+		args.args.Callback(false, err)
 		return
 	}
 
 	name := names[idx]
 	if !args.anchorKey.IsPrefix(name) {
 		log.Debug(tc, "redirected cert name mismatch", "anchor", args.anchorKey, "redirect", name)
+		args.lastError = fmt.Errorf("CertList certificate name is outside anchor key: %s", name)
+		tc.tryListedCerts(args, names, idx+1)
 		return
 	}
 	if _, ok := args.visitedCerts[name.TlvStr()]; ok {
@@ -747,10 +863,12 @@ func (tc *TrustConfig) tryListedCerts(args certListArgs, names []enc.Name, idx i
 	}
 	args.visitedCerts[name.TlvStr()] = struct{}{}
 
-	if _, ok := tc.certCache.Get(name); ok {
-		tc.PromoteAnchor(args.anchorCert, args.anchorRaw)
-		args.args.Callback(true, nil)
-		return
+	if tc.revocationStore() == nil {
+		if _, ok := tc.certCache.Get(name); ok {
+			tc.promoteAnchor(args.anchorCert, args.anchorRaw, false)
+			args.args.Callback(true, nil)
+			return
+		}
 	}
 
 	var fwHint []enc.Name
@@ -768,6 +886,7 @@ func (tc *TrustConfig) tryListedCerts(args certListArgs, names []enc.Name, idx i
 		}
 
 		if res.Error != nil {
+			args.lastError = res.Error
 			tc.tryListedCerts(args, names, idx+1)
 			return
 		}
@@ -791,15 +910,42 @@ func (tc *TrustConfig) tryListedCerts(args certListArgs, names []enc.Name, idx i
 						_ = tc.keychain.InsertCert(res.RawData.Join())
 						tc.mutex.Unlock()
 					}
-					tc.PromoteAnchor(args.anchorCert, args.anchorRaw)
+					tc.promoteAnchor(args.anchorCert, args.anchorRaw, false)
 					args.args.Callback(true, nil)
 					return
 				}
+				args.lastError = err
 				tc.tryListedCerts(args, names, idx+1)
 			},
 			IgnoreValidity: args.args.IgnoreValidity,
 			origDataName:   args.args.origDataName,
 			depth:          args.args.depth,
+
+			UseSignatureTime: args.args.UseSignatureTime,
 		})
 	})
+}
+
+// ValidateSigTime reports whether the packet's signature time falls within
+// the signing certificate's inclusive validity period.
+func ValidateSigTime(data ndn.Data, cert ndn.Data) bool {
+	if data == nil || data.Signature() == nil || cert == nil || cert.Signature() == nil {
+		return false
+	}
+
+	sigTime := data.Signature().SigTime()
+
+	if sigTime == nil {
+		return false
+	}
+
+	notBefore, notAfter := cert.Signature().Validity()
+	if val, ok := notBefore.Get(); !ok || sigTime.Before(val) {
+		return false
+	}
+	if val, ok := notAfter.Get(); !ok || sigTime.After(val) {
+		return false
+	}
+
+	return true
 }

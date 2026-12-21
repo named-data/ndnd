@@ -1092,6 +1092,11 @@ func TestTrustConfigRevocation(t *testing.T) {
 	tcTestTrustConfig = trust
 
 	require.Error(t, trust.InsertRevoke(nil))
+	revocations := sec.NewMemoryRevocationStore()
+	trust.SetRevocationStore(revocations)
+	selected := trust.Suggest(sname("/test/alice/data1"))
+	require.NotNil(t, selected)
+	require.Equal(t, aliceCertData.Name(), selected.KeyLocator())
 	require.Error(t, trust.InsertRevoke(aliceCertWire))
 	_, err = trust.CheckRevoke(nil)
 	require.Error(t, err)
@@ -1099,6 +1104,7 @@ func TestTrustConfigRevocation(t *testing.T) {
 	recordWire := makeRevocationRecordWire(t, aliceCertData, rootSigner)
 	require.NoError(t, trust.InsertRevoke(recordWire))
 	require.NoError(t, trust.InsertRevoke(recordWire))
+	require.Nil(t, trust.Suggest(sname("/test/alice/data1")))
 	conflictingRecord := tu.NoErr(sec.RevokeCert(sec.RevokeCertArgs{
 		Cert:      aliceCertData,
 		Signer:    rootSigner,
@@ -1112,15 +1118,19 @@ func TestTrustConfigRevocation(t *testing.T) {
 
 	reloadedTrust, err := sec.NewTrustConfig(keychain, schema, []enc.Name{rootCertData.Name()})
 	require.NoError(t, err)
+	reloadedTrust.SetRevocationStore(revocations)
 	stored, err = reloadedTrust.CheckRevoke(aliceCertData)
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 
 	recordData, _, err := spec.Spec{}.ReadData(enc.NewWireView(recordWire))
 	require.NoError(t, err)
-	if buf, _ := keychain.Store().Get(recordData.Name(), false); buf == nil {
-		t.Fatal("revocation record not in store")
-	}
+	buf, err := revocations.Get(recordData.Name())
+	require.NoError(t, err)
+	require.NotEmpty(t, buf)
+	keychainRecord, err := keychain.Store().Get(recordData.Name(), false)
+	require.NoError(t, err)
+	require.Empty(t, keychainRecord)
 
 	require.False(t, validateSync(ValidateSyncOptions{
 		name:   "/test/alice/data1",
@@ -1178,6 +1188,7 @@ func TestTrustConfigRevocationNotBefore(t *testing.T) {
 
 	// Issue a revocation record with NotBefore set to the future. A cert whose
 	// signature timestamp is older than NotBefore must still validate.
+	trust.SetRevocationStore(sec.NewMemoryRevocationStore())
 	recordWire := tu.NoErr(sec.RevokeCert(sec.RevokeCertArgs{
 		Cert:      daveCertData,
 		Signer:    rootSigner,
