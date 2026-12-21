@@ -292,14 +292,14 @@ func (Spec) MakeData(name enc.Name, config *ndn.DataConfig, content enc.Wire, si
 
 		data.SignatureInfo = &SignatureInfo{
 			SignatureType: uint64(signer.Type()),
+			SignatureTime: config.SigTime,
+		}
+		if !data.SignatureInfo.SignatureTime.IsSet() {
+			data.SignatureInfo.SignatureTime = optional.Some(time.Duration(time.Now().UnixMilli()) * time.Millisecond)
 		}
 
 		if key := signer.KeyLocator(); key != nil {
 			data.SignatureInfo.KeyLocator = &KeyLocator{Name: key}
-		}
-
-		if config.SigTime.IsSet() {
-			data.SignatureInfo.SignatureTime = config.SigTime
 		}
 
 		if config.SigNotBefore.IsSet() && config.SigNotAfter.IsSet() {
