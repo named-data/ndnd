@@ -184,7 +184,7 @@ type TrustConfigValidateArgs struct {
 	Callback func(bool, error)
 	// OverrideName is an override for the data name (advanced usage).
 	OverrideName enc.Name
-	// ignore ValidityPeriod in the valication chain
+	// ignore ValidityPeriod in the validation chain
 	IgnoreValidity optional.Optional[bool]
 	// origDataName is the original data name being verified.
 	origDataName enc.Name
@@ -204,6 +204,10 @@ type TrustConfigValidateArgs struct {
 
 	// depth is the maximum depth of the validation chain.
 	depth int
+
+	// UseSignatureTime checks each signature against its signer's validity at
+	// the packet's signed timestamp. IgnoreValidity overrides this check.
+	UseSignatureTime optional.Optional[bool]
 }
 
 // Validate validates a Data packet using a fetch API.
@@ -243,7 +247,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 	// Bail if the data is a cert and is not fresh
 	if t, ok := args.Data.ContentType().Get(); ok && t == ndn.ContentTypeKey {
 		if !isRevocationRecordName(args.Data.Name()) &&
-			!args.IgnoreValidity.GetOr(false) && CertIsExpired(args.Data) {
+			!args.UseSignatureTime.GetOr(false) && CertIsExpired(args.Data) &&
+			!args.IgnoreValidity.GetOr(false) {
 			args.Callback(false, fmt.Errorf("certificate is expired: %s", args.Data.Name()))
 			return
 		}
@@ -277,6 +282,17 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			return
 		}
 
+		if !args.IgnoreValidity.GetOr(false) {
+			if args.UseSignatureTime.GetOr(false) && !ValidateSigTime(args.Data, args.cert) {
+				args.Callback(false, fmt.Errorf("data not signed during validity period: %s", args.cert.Name()))
+				return
+			}
+			if !args.UseSignatureTime.GetOr(false) && CertIsExpired(args.cert) {
+				args.Callback(false, fmt.Errorf("signing certificate is expired: %s", args.cert.Name()))
+				return
+			}
+		}
+
 		// Check schema if the key is allowed
 		if args.crossSchemaIsValid {
 			// continue
@@ -301,6 +317,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 				IgnoreValidity: args.IgnoreValidity,
 				cert:           args.cert,
 				depth:          args.depth,
+
+				UseSignatureTime: args.UseSignatureTime,
 			})
 			return
 		} else {
@@ -373,6 +391,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			certIsValid: false,
 
 			crossSchemaIsValid: false,
+
+			UseSignatureTime: args.UseSignatureTime,
 
 			depth: args.depth,
 		})
@@ -447,8 +467,8 @@ func (tc *TrustConfig) Validate(args TrustConfigValidateArgs) {
 			return
 		}
 
-		// Bail if the fetched cert is not fresh
-		if !args.IgnoreValidity.GetOr(false) && CertIsExpired(res.Data) {
+		// Bail if the fetched cert is not fresh and not using signature time flow
+		if !args.UseSignatureTime.GetOr(false) && CertIsExpired(res.Data) && !args.IgnoreValidity.GetOr(false) {
 			args.Callback(false, fmt.Errorf("certificate is expired: %s", res.Data.Name()))
 			return
 		}
@@ -486,9 +506,19 @@ func (tc *TrustConfig) validateCrossSchema(args TrustConfigValidateArgs) {
 	}
 
 	// Check validity period of the cross schema
-	if !args.IgnoreValidity.GetOr(false) && CertIsExpired(crossData) {
-		args.Callback(false, fmt.Errorf("cross schema is expired: %s", crossData.Name()))
-		return
+	if !args.IgnoreValidity.GetOr(false) {
+		if args.UseSignatureTime.GetOr(false) {
+			// Cross schema was valid at signature time
+			if !ValidateSigTime(args.Data, crossData) {
+				args.Callback(false, fmt.Errorf("cross schema signature time invalid: %s", crossData.Name()))
+				return
+			}
+		} else {
+			if CertIsExpired(crossData) {
+				args.Callback(false, fmt.Errorf("cross schema is expired: %s", crossData.Name()))
+				return
+			}
+		}
 	}
 
 	// Parse the cross schema content
@@ -520,12 +550,18 @@ func (tc *TrustConfig) validateCrossSchema(args TrustConfigValidateArgs) {
 		IgnoreValidity: args.IgnoreValidity,
 
 		depth: args.depth,
+
+		UseSignatureTime: args.UseSignatureTime,
 	})
 }
 
 func (tc *TrustConfig) handleSelfSignedCert(args TrustConfigValidateArgs, keyLocator enc.Name) {
 	if len(args.DataSigCov) == 0 {
 		args.Callback(false, fmt.Errorf("cert sig covered is nil: %s", args.Data.Name()))
+		return
+	}
+	if args.UseSignatureTime.GetOr(false) && !args.IgnoreValidity.GetOr(false) && !ValidateSigTime(args.Data, args.Data) {
+		args.Callback(false, fmt.Errorf("self-signed certificate signature time is outside its validity period: %s", args.Data.Name()))
 		return
 	}
 
@@ -708,6 +744,10 @@ func (tc *TrustConfig) processCertList(args certListArgs, listData ndn.Data, lis
 		args.args.Callback(false, fmt.Errorf("certlist invalid"))
 		return
 	}
+	if args.args.UseSignatureTime.GetOr(false) && !args.args.IgnoreValidity.GetOr(false) && !ValidateSigTime(listData, args.anchorCert) {
+		args.args.Callback(false, fmt.Errorf("CertList signature time is outside anchor validity: %s", listData.Name()))
+		return
+	}
 	if listSigCov != nil {
 		valid, err := signer.ValidateData(listData, listSigCov, args.anchorCert)
 		if !valid || err != nil {
@@ -800,6 +840,32 @@ func (tc *TrustConfig) tryListedCerts(args certListArgs, names []enc.Name, idx i
 			IgnoreValidity: args.args.IgnoreValidity,
 			origDataName:   args.args.origDataName,
 			depth:          args.args.depth,
+
+			UseSignatureTime: args.args.UseSignatureTime,
 		})
 	})
+}
+
+// ValidateSigTime reports whether the packet's signature time falls within
+// the signing certificate's inclusive validity period.
+func ValidateSigTime(data ndn.Data, cert ndn.Data) bool {
+	if data == nil || data.Signature() == nil || cert == nil || cert.Signature() == nil {
+		return false
+	}
+
+	sigTime := data.Signature().SigTime()
+
+	if sigTime == nil {
+		return false
+	}
+
+	notBefore, notAfter := cert.Signature().Validity()
+	if val, ok := notBefore.Get(); !ok || sigTime.Before(val) {
+		return false
+	}
+	if val, ok := notAfter.Get(); !ok || sigTime.After(val) {
+		return false
+	}
+
+	return true
 }
