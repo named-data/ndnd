@@ -55,7 +55,7 @@ func Await(promise js.Value) (val js.Value, err error) {
 		return nil
 	})
 	reject = js.FuncOf(func(this js.Value, p []js.Value) any {
-		res <- errors.New(p[0].String())
+		res <- errors.New(js.Global().Get("String").Invoke(p[0]).String())
 		resolve.Release()
 		reject.Release()
 		return nil

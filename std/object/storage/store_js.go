@@ -105,12 +105,16 @@ func (s *JsStore) Put(name enc.Name, wire []byte) error {
 	// and deadlock if called from a js function
 	promise := s.api.Call("put", name_js, wire_js, s.tx) // yolo
 	if s.tx != 0 {
-		jsutil.Await(promise)
+		if _, err := jsutil.Await(promise); err != nil {
+			return err
+		}
 	}
 
-	// Cache the item
-	tlvStr := unsafe.String(unsafe.SliceData(tlvBytes), len(tlvBytes)) // no copy
-	s.insertCache(tlvStr, wire)
+	// Bulk writes become visible only after a successful commit.
+	if s.tx == 0 {
+		tlvStr := unsafe.String(unsafe.SliceData(tlvBytes), len(tlvBytes)) // no copy
+		s.insertCache(tlvStr, wire)
+	}
 
 	return nil
 }
@@ -158,16 +162,19 @@ func (s *JsStore) Begin() (ndn.Store, error) {
 	}, nil
 }
 
-// (AI GENERATED DESCRIPTION): Commits the current transaction to the underlying store via the JavaScript API and waits for its completion.
+// Commit waits for the JavaScript transaction to complete.
 func (s *JsStore) Commit() error {
-	jsutil.Await(s.api.Call("commit", s.tx))
-	return nil
+	_, err := jsutil.Await(s.api.Call("commit", s.tx))
+	if err == nil {
+		s.ClearCache()
+	}
+	return err
 }
 
-// (AI GENERATED DESCRIPTION): Rolls back the current transaction by invoking the JavaScript API’s `rollback` method on the transaction and waiting for completion.
+// Rollback discards the current transaction.
 func (s *JsStore) Rollback() error {
-	jsutil.Await(s.api.Call("rollback", s.tx))
-	return nil
+	_, err := jsutil.Await(s.api.Call("rollback", s.tx))
+	return err
 }
 
 // (AI GENERATED DESCRIPTION): Clears the JsStore's cache by repeatedly popping items from the priority queue and deleting their corresponding entries from the internal cache map.
