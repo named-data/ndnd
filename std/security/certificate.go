@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	enc "github.com/named-data/ndnd/std/encoding"
@@ -18,8 +19,7 @@ import (
 // per RFC 5280 / UCLA-IRL/ndnrevoke.
 type RevocationReason uint64
 
-// Revocation reason codes from RFC 5280 / UCLA-IRL/ndnrevoke.
-// RFC 5280 slots 7 (removeFromCRL) and 8 are intentionally unused.
+// Revocation reason codes supported by this API (RFC 5280 / UCLA-IRL/ndnrevoke).
 const (
 	RevocationReasonUnspecified          RevocationReason = 0
 	RevocationReasonKeyCompromise        RevocationReason = 1
@@ -38,15 +38,15 @@ const defaultRevocationFreshness = 8760 * time.Hour
 type RevokeCertArgs struct {
 	// Cert is the certificate being revoked.
 	Cert ndn.Data
-	// Signer signs the revocation record Data packet. May be nil for unsigned records.
+	// Signer signs the revocation record Data packet and must be non-nil.
 	Signer ndn.Signer
-	// Reason is the revocation reason code.
+	// Reason is an open uint8 revocation reason value.
 	Reason RevocationReason
 	// Timestamp is the revocation timestamp. Defaults to now.
 	Timestamp optional.Optional[time.Time]
-	// NotBefore marks data produced before this timestamp as still valid.
+	// NotBefore exempts certificates signed strictly before this timestamp.
 	NotBefore optional.Optional[time.Time]
-	// Freshness is the FreshnessPeriod of the record Data packet.
+	// Freshness is the non-negative FreshnessPeriod of the record Data packet.
 	Freshness optional.Optional[time.Duration]
 }
 
@@ -165,6 +165,19 @@ func RevokeCert(args RevokeCertArgs) (enc.Wire, error) {
 	if args.Cert == nil {
 		return nil, fmt.Errorf("certificate is nil")
 	}
+	if args.Signer == nil || args.Signer.Type() == ndn.SignatureNone {
+		return nil, fmt.Errorf("revocation signer is required")
+	}
+	if ct, ok := args.Cert.ContentType().Get(); !ok || ct != ndn.ContentTypeKey {
+		return nil, fmt.Errorf("invalid revocation target content type")
+	}
+	if args.Reason > math.MaxUint8 {
+		return nil, fmt.Errorf("revocation reason must be in the uint8 range")
+	}
+	freshness := args.Freshness.GetOr(defaultRevocationFreshness)
+	if freshness < 0 {
+		return nil, fmt.Errorf("revocation freshness must be non-negative")
+	}
 
 	recordName, ok := revocationRecordName(args.Cert)
 	if !ok {
@@ -172,6 +185,9 @@ func RevokeCert(args RevokeCertArgs) (enc.Wire, error) {
 	}
 
 	timestamp := args.Timestamp.GetOr(time.Now())
+	if timestamp.UnixMilli() < 0 || timestamp.UnixMilli() > math.MaxInt64/int64(time.Millisecond) {
+		return nil, fmt.Errorf("revocation timestamp is outside the signature-time range")
+	}
 	hash := sha256.Sum256(args.Cert.Content().Join())
 	record := revocationtlv.RevocationRecord{
 		Timestamp:     uint64(timestamp.UnixMilli()),
@@ -179,13 +195,17 @@ func RevokeCert(args RevokeCertArgs) (enc.Wire, error) {
 		PublicKeyHash: hash[:],
 	}
 	if nb, ok := args.NotBefore.Get(); ok {
+		if nb.UnixMilli() < 0 {
+			return nil, fmt.Errorf("revocation NotBefore must be non-negative")
+		}
 		record.NotBefore = optional.Some(uint64(nb.UnixMilli()))
 	}
 
 	// Create revocation record data
 	cfg := &ndn.DataConfig{
 		ContentType: optional.Some(ndn.ContentTypeKey),
-		Freshness:   optional.Some(args.Freshness.GetOr(defaultRevocationFreshness)),
+		Freshness:   optional.Some(freshness),
+		SigTime:     optional.Some(time.Duration(timestamp.UnixMilli()) * time.Millisecond),
 	}
 
 	encoded, err := spec.Spec{}.MakeData(recordName, cfg, record.Encode(), args.Signer)
@@ -201,9 +221,9 @@ func revocationRecordName(cert ndn.Data) (enc.Name, bool) {
 		return nil, false
 	}
 
-	certName := stripImplicitDigest(cert.Name())
+	certName := cert.Name()
 	identity, err := GetIdentityFromCertName(certName)
-	if err != nil || !certName.At(-1).IsVersion() {
+	if err != nil || !validRevocationCertName(certName) {
 		return nil, false
 	}
 
@@ -214,8 +234,12 @@ func revocationRecordName(cert ndn.Data) (enc.Name, bool) {
 }
 
 // CertNameFromRevocationRecordName returns the certificate name encoded by a
-// revocation record name.
+// revocation record name. A lookup full name may include one terminal implicit
+// SHA-256 digest; the signed Data name itself must not contain one.
 func CertNameFromRevocationRecordName(name enc.Name) (enc.Name, error) {
+	if name.At(-1).Typ == enc.TypeImplicitSha256DigestComponent && len(name.At(-1).Val) != sha256.Size {
+		return nil, fmt.Errorf("invalid implicit digest in revocation lookup name: %s", name)
+	}
 	name = stripImplicitDigest(name)
 	if len(name) < 6 ||
 		!name.At(-5).IsGeneric("REVOKE") ||
@@ -228,10 +252,32 @@ func CertNameFromRevocationRecordName(name enc.Name) (enc.Name, error) {
 	copy(certName, name.Prefix(-1))
 	certName[len(name)-5] = enc.NewGenericComponent("KEY")
 
-	if _, err := GetIdentityFromCertName(certName); err != nil {
-		return nil, fmt.Errorf("invalid revocation record name %s: %w", name, err)
+	if !validRevocationCertName(certName) {
+		return nil, fmt.Errorf("invalid revocation record name: %s", name)
 	}
 	return certName, nil
+}
+
+func validRevocationCertName(name enc.Name) bool {
+	if len(name) < 5 || containsImplicitDigest(name) || !name.At(-4).IsGeneric("KEY") || !name.At(-1).IsVersion() {
+		return false
+	}
+	for _, component := range name[len(name)-3 : len(name)-1] {
+		if component.Typ != enc.TypeGenericNameComponent || len(component.Val) == 0 {
+			return false
+		}
+	}
+	length := len(name.At(-1).Val)
+	return length == 1 || length == 2 || length == 4 || length == 8
+}
+
+func containsImplicitDigest(name enc.Name) bool {
+	for _, component := range name {
+		if component.Typ == enc.TypeImplicitSha256DigestComponent {
+			return true
+		}
+	}
+	return false
 }
 
 func isRevocationRecordName(name enc.Name) bool {
