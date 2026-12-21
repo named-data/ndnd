@@ -308,7 +308,7 @@ func TestSuggestSkipsExpiredCert(t *testing.T) {
 
 	sugg := s.Suggest(pkt, kc)
 	require.NotNil(t, sugg)
-	require.Equal(t, baseCertName, sugg.KeyLocator())
+	require.Equal(t, validName, sugg.KeyLocator())
 }
 
 func buildCert(t *testing.T, signer ndn.Signer, name enc.Name, notAfter time.Time) *ndn.EncodedData {
