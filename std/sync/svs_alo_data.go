@@ -266,7 +266,8 @@ func (s *SvsALO) fetchPublication(publisher enc.Name, bootTime, seqNo uint64, fe
 		TryStore:      s.opts.TryStore,
 		OnCertExpired: s.opts.Svs.OnCertExpired,
 		Callback: func(status ndn.ConsumeState) {
-			s.completeFetch(publisher, bootTime, seqNo, fetch, status)
+			// Delivery can block on a subscriber waiting for the same engine.
+			go s.completeFetch(publisher, bootTime, seqNo, fetch, status)
 		},
 	})
 }

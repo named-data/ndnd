@@ -321,7 +321,10 @@ func (s *SvsALO) run() {
 func (s *SvsALO) onSvsUpdate(update SvSyncUpdate) {
 	defer func() {
 		if s.onPublisher != nil {
-			s.publpipe <- update.Name
+			select {
+			case s.publpipe <- update.Name:
+			case <-s.delivery.done:
+			}
 		}
 	}()
 
