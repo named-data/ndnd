@@ -60,10 +60,10 @@ func main() {
 	// Announce group prefix route
 	client.AnnouncePrefix(ndn.Announcement{
 		Expose:    true,
-		Name:      group,
+		Name:      svsync.SyncPrefix(),
 		Multicast: true,
 	})
-	defer client.WithdrawPrefix(group, nil)
+	defer client.WithdrawPrefix(svsync.SyncPrefix(), nil)
 
 	err = svsync.Start()
 	if err != nil {

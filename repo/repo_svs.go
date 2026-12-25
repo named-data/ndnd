@@ -72,8 +72,7 @@ func (r *RepoSvs) Start() (err error) {
 		}
 	}
 
-	// As of writing this, this is no way to get multicast without specifying
-	// a prefix (fw strategy is implemented only for prefixes)
+	// The sync namespace may be separate from the data namespace.
 	var multicastPrefix enc.Name = nil
 	if r.cmd.MulticastPrefix != nil {
 		multicastPrefix = r.cmd.MulticastPrefix.Name
@@ -129,23 +128,14 @@ func (r *RepoSvs) Start() (err error) {
 		r.commitState(pub.State)
 	})
 
-	// This covers both the sync prefix and all producers' data prefixes.
+	// Keep the data fallback unicast. The more specific sync route must
+	// explicitly opt into BIER even when no multicast namespace is set.
 	r.client.AnnouncePrefix(ndn.Announcement{
-		Name:    r.svsalo.GroupPrefix(),
-		Cost:    1000,
-		Expose:  true,
-		OnError: nil, // TODO
+		Name: r.svsalo.GroupPrefix(), Cost: 1000, Expose: true,
 	})
-
-	// If multicast prefix is specified, we need to announce sync prefix separately
-	if multicastPrefix != nil {
-		r.client.AnnouncePrefix(ndn.Announcement{
-			Name:    r.svsalo.SyncPrefix(),
-			Cost:    1000,
-			Expose:  true,
-			OnError: nil, // TODO
-		})
-	}
+	r.client.AnnouncePrefix(ndn.Announcement{
+		Name: r.svsalo.SyncPrefix(), Cost: 1000, Expose: true, Multicast: true,
+	})
 
 	// Start SVS ALO
 	if err = r.svsalo.Start(); err != nil {
@@ -158,7 +148,7 @@ func (r *RepoSvs) Start() (err error) {
 	return nil
 }
 
-// (AI GENERATED DESCRIPTION): Stops the repository’s SVS service by withdrawing its group and optional multicast prefixes from the NDN client and stopping the underlying SVS ALO component.
+// Stop withdraws both advertised routes and stops the session.
 func (r *RepoSvs) Stop() (err error) {
 	log.Info(r, "Stopping SVS")
 	r.blobMu.Lock()
@@ -172,13 +162,10 @@ func (r *RepoSvs) Stop() (err error) {
 		return nil
 	}
 
-	// Withdraw group prefix.
+	// Withdraw the same data and sync prefixes advertised at startup.
 	r.client.WithdrawPrefix(r.svsalo.GroupPrefix(), nil)
 
-	// Withdraw multicast prefix.
-	if r.cmd.MulticastPrefix != nil {
-		r.client.WithdrawPrefix(r.cmd.MulticastPrefix.Name, nil)
-	}
+	r.client.WithdrawPrefix(r.svsalo.SyncPrefix(), nil)
 
 	// Stop SVS ALO
 	if err = r.svsalo.Stop(); err != nil {

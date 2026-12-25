@@ -69,7 +69,7 @@ def scenario(ndn: Minindn, network="/minindn"):
     chatters = random.sample(sorted(hosts, key=lambda h: h.name), min(8, len(hosts)))
     producers = chatters[:2]
     consumers = chatters[2:]
-    sync_prefix = "/ndn/svs/32=svs"
+    sync_prefix = "/ndn/svs/32=svs/v=3"
     procs = {}
     logs = {}
 

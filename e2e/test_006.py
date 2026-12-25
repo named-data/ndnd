@@ -139,7 +139,7 @@ def _run_edge_alo_latest_multicast(edges, cores):
     producer_count = min(2, len(ordered_edges) - 1)
     producers = ordered_edges[:producer_count]
     consumers = ordered_edges[producer_count:]
-    sync_prefix = "/ndn/svs/32=svs"
+    sync_prefix = "/ndn/svs/32=svs/v=3"
     procs = {}
     logs = {}
 
