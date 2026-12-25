@@ -48,6 +48,7 @@ type SnapshotNodeHistory struct {
 	OnCertExpired ndn.CertExpiredCallback
 	// repoKnown is the known snapshot sequence number.
 	repoKnown SvMap[uint64]
+	tryStore  bool
 
 	// pss is the struct from the svs layer.
 	pss snapPsState
@@ -211,6 +212,7 @@ func (s *SnapshotNodeHistory) handleIndex(node enc.Name, boot uint64, known uint
 			snapName := s.snapName(node, boot).WithVersion(seqNo)
 			s.Client.ConsumeExt(ndn.ConsumeExtArgs{
 				Name:          snapName,
+				TryStore:      s.tryStore,
 				OnCertExpired: s.OnCertExpired,
 				Callback:      func(cstate ndn.ConsumeState) { snapC <- cstate },
 			})
