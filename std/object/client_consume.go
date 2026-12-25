@@ -92,13 +92,8 @@ func (c *Client) consumeObject(state *ConsumeState) {
 		return
 	}
 
-	// passes ownership of state and callback to fetcher
-	if state.args.TryStore {
-		// Serialize store reads with local results posted by ExpressR.
-		c.engine.Post(func() { c.fetcher.add(state) })
-		return
-	}
-	c.fetcher.add(state)
+	// Serialize concurrent fetches with segment callbacks on the engine.
+	c.engine.Post(func() { c.fetcher.add(state) })
 }
 
 // consumeObjectWithMeta consumes an object with a given metadata
