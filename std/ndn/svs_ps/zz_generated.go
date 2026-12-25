@@ -14,10 +14,14 @@ type InstanceStateEncoder struct {
 	Name_length uint
 
 	StateVector_encoder svs.StateVectorEncoder
+	Received_subencoder []struct {
+		Received_encoder ProgressEncoder
+	}
 }
 
 type InstanceStateParsingContext struct {
 	StateVector_context svs.StateVectorParsingContext
+	Received_context    ProgressParsingContext
 }
 
 func (encoder *InstanceStateEncoder) Init(value *InstanceState) {
@@ -30,6 +34,29 @@ func (encoder *InstanceStateEncoder) Init(value *InstanceState) {
 
 	if value.StateVector != nil {
 		encoder.StateVector_encoder.Init(value.StateVector)
+	}
+	{
+		Received_l := len(value.Received)
+		encoder.Received_subencoder = make([]struct {
+			Received_encoder ProgressEncoder
+		}, Received_l)
+		for i := 0; i < Received_l; i++ {
+			pseudoEncoder := &encoder.Received_subencoder[i]
+			pseudoValue := struct {
+				Received *Progress
+			}{
+				Received: value.Received[i],
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Received != nil {
+					encoder.Received_encoder.Init(value.Received)
+				}
+				_ = encoder
+				_ = value
+			}
+		}
 	}
 
 	l := uint(0)
@@ -45,6 +72,27 @@ func (encoder *InstanceStateEncoder) Init(value *InstanceState) {
 		l += uint(enc.TLNum(encoder.StateVector_encoder.Length).EncodingLength())
 		l += encoder.StateVector_encoder.Length
 	}
+	if value.Received != nil {
+		for seq_i, seq_v := range value.Received {
+			pseudoEncoder := &encoder.Received_subencoder[seq_i]
+			pseudoValue := struct {
+				Received *Progress
+			}{
+				Received: seq_v,
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Received != nil {
+					l += 1
+					l += uint(enc.TLNum(encoder.Received_encoder.Length).EncodingLength())
+					l += encoder.Received_encoder.Length
+				}
+				_ = encoder
+				_ = value
+			}
+		}
+	}
 	encoder.Length = l
 
 }
@@ -52,6 +100,7 @@ func (encoder *InstanceStateEncoder) Init(value *InstanceState) {
 func (context *InstanceStateParsingContext) Init() {
 
 	context.StateVector_context.Init()
+	context.Received_context.Init()
 }
 
 func (encoder *InstanceStateEncoder) EncodeInto(value *InstanceState, buf []byte) {
@@ -80,6 +129,31 @@ func (encoder *InstanceStateEncoder) EncodeInto(value *InstanceState, buf []byte
 			pos += encoder.StateVector_encoder.Length
 		}
 	}
+	if value.Received != nil {
+		for seq_i, seq_v := range value.Received {
+			pseudoEncoder := &encoder.Received_subencoder[seq_i]
+			pseudoValue := struct {
+				Received *Progress
+			}{
+				Received: seq_v,
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Received != nil {
+					buf[pos] = byte(218)
+					pos += 1
+					pos += uint(enc.TLNum(encoder.Received_encoder.Length).EncodeInto(buf[pos:]))
+					if encoder.Received_encoder.Length > 0 {
+						encoder.Received_encoder.EncodeInto(value.Received, buf[pos:])
+						pos += encoder.Received_encoder.Length
+					}
+				}
+				_ = encoder
+				_ = value
+			}
+		}
+	}
 }
 
 func (encoder *InstanceStateEncoder) Encode(value *InstanceState) enc.Wire {
@@ -97,6 +171,7 @@ func (context *InstanceStateParsingContext) Parse(reader enc.WireView, ignoreCri
 	var handled_Name bool = false
 	var handled_BootstrapTime bool = false
 	var handled_StateVector bool = false
+	var handled_Received bool = false
 
 	progress := -1
 	_ = progress
@@ -155,6 +230,26 @@ func (context *InstanceStateParsingContext) Parse(reader enc.WireView, ignoreCri
 					handled_StateVector = true
 					value.StateVector, err = context.StateVector_context.Parse(reader.Delegate(int(l)), ignoreCritical)
 				}
+			case 218:
+				if true {
+					handled = true
+					handled_Received = true
+					if value.Received == nil {
+						value.Received = make([]*Progress, 0)
+					}
+					{
+						pseudoValue := struct {
+							Received *Progress
+						}{}
+						{
+							value := &pseudoValue
+							value.Received, err = context.Received_context.Parse(reader.Delegate(int(l)), ignoreCritical)
+							_ = value
+						}
+						value.Received = append(value.Received, pseudoValue.Received)
+					}
+					progress--
+				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -181,6 +276,9 @@ func (context *InstanceStateParsingContext) Parse(reader enc.WireView, ignoreCri
 	}
 	if !handled_StateVector && err == nil {
 		value.StateVector = nil
+	}
+	if !handled_Received && err == nil {
+		// sequence - skip
 	}
 
 	if err != nil {
@@ -934,6 +1032,466 @@ func (value *HistoryIndex) Bytes() []byte {
 
 func ParseHistoryIndex(reader enc.WireView, ignoreCritical bool) (*HistoryIndex, error) {
 	context := HistoryIndexParsingContext{}
+	context.Init()
+	return context.Parse(reader, ignoreCritical)
+}
+
+type ProgressEncoder struct {
+	Length uint
+
+	Name_length uint
+
+	Ranges_subencoder []struct {
+		Ranges_encoder SeqNoRangeEncoder
+	}
+}
+
+type ProgressParsingContext struct {
+	Ranges_context SeqNoRangeParsingContext
+}
+
+func (encoder *ProgressEncoder) Init(value *Progress) {
+	if value.Name != nil {
+		encoder.Name_length = 0
+		for _, c := range value.Name {
+			encoder.Name_length += uint(c.EncodingLength())
+		}
+	}
+
+	{
+		Ranges_l := len(value.Ranges)
+		encoder.Ranges_subencoder = make([]struct {
+			Ranges_encoder SeqNoRangeEncoder
+		}, Ranges_l)
+		for i := 0; i < Ranges_l; i++ {
+			pseudoEncoder := &encoder.Ranges_subencoder[i]
+			pseudoValue := struct {
+				Ranges *SeqNoRange
+			}{
+				Ranges: value.Ranges[i],
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Ranges != nil {
+					encoder.Ranges_encoder.Init(value.Ranges)
+				}
+				_ = encoder
+				_ = value
+			}
+		}
+	}
+
+	l := uint(0)
+	if value.Name != nil {
+		l += 1
+		l += uint(enc.TLNum(encoder.Name_length).EncodingLength())
+		l += encoder.Name_length
+	}
+	l += 1
+	l += uint(1 + enc.Nat(value.BootstrapTime).EncodingLength())
+	l += 1
+	l += uint(1 + enc.Nat(value.SeqNo).EncodingLength())
+	if value.Ranges != nil {
+		for seq_i, seq_v := range value.Ranges {
+			pseudoEncoder := &encoder.Ranges_subencoder[seq_i]
+			pseudoValue := struct {
+				Ranges *SeqNoRange
+			}{
+				Ranges: seq_v,
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Ranges != nil {
+					l += 1
+					l += uint(enc.TLNum(encoder.Ranges_encoder.Length).EncodingLength())
+					l += encoder.Ranges_encoder.Length
+				}
+				_ = encoder
+				_ = value
+			}
+		}
+	}
+	encoder.Length = l
+
+}
+
+func (context *ProgressParsingContext) Init() {
+
+	context.Ranges_context.Init()
+}
+
+func (encoder *ProgressEncoder) EncodeInto(value *Progress, buf []byte) {
+
+	pos := uint(0)
+
+	if value.Name != nil {
+		buf[pos] = byte(7)
+		pos += 1
+		pos += uint(enc.TLNum(encoder.Name_length).EncodeInto(buf[pos:]))
+		for _, c := range value.Name {
+			pos += uint(c.EncodeInto(buf[pos:]))
+		}
+	}
+	buf[pos] = byte(212)
+	pos += 1
+
+	buf[pos] = byte(enc.Nat(value.BootstrapTime).EncodeInto(buf[pos+1:]))
+	pos += uint(1 + buf[pos])
+	buf[pos] = byte(214)
+	pos += 1
+
+	buf[pos] = byte(enc.Nat(value.SeqNo).EncodeInto(buf[pos+1:]))
+	pos += uint(1 + buf[pos])
+	if value.Ranges != nil {
+		for seq_i, seq_v := range value.Ranges {
+			pseudoEncoder := &encoder.Ranges_subencoder[seq_i]
+			pseudoValue := struct {
+				Ranges *SeqNoRange
+			}{
+				Ranges: seq_v,
+			}
+			{
+				encoder := pseudoEncoder
+				value := &pseudoValue
+				if value.Ranges != nil {
+					buf[pos] = byte(216)
+					pos += 1
+					pos += uint(enc.TLNum(encoder.Ranges_encoder.Length).EncodeInto(buf[pos:]))
+					if encoder.Ranges_encoder.Length > 0 {
+						encoder.Ranges_encoder.EncodeInto(value.Ranges, buf[pos:])
+						pos += encoder.Ranges_encoder.Length
+					}
+				}
+				_ = encoder
+				_ = value
+			}
+		}
+	}
+}
+
+func (encoder *ProgressEncoder) Encode(value *Progress) enc.Wire {
+
+	wire := make(enc.Wire, 1)
+	wire[0] = make([]byte, encoder.Length)
+	buf := wire[0]
+	encoder.EncodeInto(value, buf)
+
+	return wire
+}
+
+func (context *ProgressParsingContext) Parse(reader enc.WireView, ignoreCritical bool) (*Progress, error) {
+
+	var handled_Name bool = false
+	var handled_BootstrapTime bool = false
+	var handled_SeqNo bool = false
+	var handled_Ranges bool = false
+
+	progress := -1
+	_ = progress
+
+	value := &Progress{}
+	var err error
+	var startPos int
+	for {
+		startPos = reader.Pos()
+		if startPos >= reader.Length() {
+			break
+		}
+		typ := enc.TLNum(0)
+		l := enc.TLNum(0)
+		typ, err = reader.ReadTLNum()
+		if err != nil {
+			return nil, enc.ErrFailToParse{TypeNum: 0, Err: err}
+		}
+		l, err = reader.ReadTLNum()
+		if err != nil {
+			return nil, enc.ErrFailToParse{TypeNum: 0, Err: err}
+		}
+
+		err = nil
+		if handled := false; true {
+			switch typ {
+			case 7:
+				if true {
+					handled = true
+					handled_Name = true
+					delegate := reader.Delegate(int(l))
+					value.Name, err = delegate.ReadName()
+				}
+			case 212:
+				if true {
+					handled = true
+					handled_BootstrapTime = true
+					value.BootstrapTime = uint64(0)
+					{
+						for i := 0; i < int(l); i++ {
+							x := byte(0)
+							x, err = reader.ReadByte()
+							if err != nil {
+								if err == io.EOF {
+									err = io.ErrUnexpectedEOF
+								}
+								break
+							}
+							value.BootstrapTime = uint64(value.BootstrapTime<<8) | uint64(x)
+						}
+					}
+				}
+			case 214:
+				if true {
+					handled = true
+					handled_SeqNo = true
+					value.SeqNo = uint64(0)
+					{
+						for i := 0; i < int(l); i++ {
+							x := byte(0)
+							x, err = reader.ReadByte()
+							if err != nil {
+								if err == io.EOF {
+									err = io.ErrUnexpectedEOF
+								}
+								break
+							}
+							value.SeqNo = uint64(value.SeqNo<<8) | uint64(x)
+						}
+					}
+				}
+			case 216:
+				if true {
+					handled = true
+					handled_Ranges = true
+					if value.Ranges == nil {
+						value.Ranges = make([]*SeqNoRange, 0)
+					}
+					{
+						pseudoValue := struct {
+							Ranges *SeqNoRange
+						}{}
+						{
+							value := &pseudoValue
+							value.Ranges, err = context.Ranges_context.Parse(reader.Delegate(int(l)), ignoreCritical)
+							_ = value
+						}
+						value.Ranges = append(value.Ranges, pseudoValue.Ranges)
+					}
+					progress--
+				}
+			default:
+				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
+					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
+				}
+				handled = true
+				err = reader.Skip(int(l))
+			}
+			if err == nil && !handled {
+			}
+			if err != nil {
+				return nil, enc.ErrFailToParse{TypeNum: typ, Err: err}
+			}
+		}
+	}
+
+	startPos = reader.Pos()
+	err = nil
+
+	if !handled_Name && err == nil {
+		value.Name = nil
+	}
+	if !handled_BootstrapTime && err == nil {
+		err = enc.ErrSkipRequired{Name: "BootstrapTime", TypeNum: 212}
+	}
+	if !handled_SeqNo && err == nil {
+		err = enc.ErrSkipRequired{Name: "SeqNo", TypeNum: 214}
+	}
+	if !handled_Ranges && err == nil {
+		// sequence - skip
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return value, nil
+}
+
+func (value *Progress) Encode() enc.Wire {
+	encoder := ProgressEncoder{}
+	encoder.Init(value)
+	return encoder.Encode(value)
+}
+
+func (value *Progress) Bytes() []byte {
+	return value.Encode().Join()
+}
+
+func ParseProgress(reader enc.WireView, ignoreCritical bool) (*Progress, error) {
+	context := ProgressParsingContext{}
+	context.Init()
+	return context.Parse(reader, ignoreCritical)
+}
+
+type SeqNoRangeEncoder struct {
+	Length uint
+}
+
+type SeqNoRangeParsingContext struct {
+}
+
+func (encoder *SeqNoRangeEncoder) Init(value *SeqNoRange) {
+
+	l := uint(0)
+	l += 1
+	l += uint(1 + enc.Nat(value.First).EncodingLength())
+	l += 1
+	l += uint(1 + enc.Nat(value.Last).EncodingLength())
+	encoder.Length = l
+
+}
+
+func (context *SeqNoRangeParsingContext) Init() {
+
+}
+
+func (encoder *SeqNoRangeEncoder) EncodeInto(value *SeqNoRange, buf []byte) {
+
+	pos := uint(0)
+
+	buf[pos] = byte(214)
+	pos += 1
+
+	buf[pos] = byte(enc.Nat(value.First).EncodeInto(buf[pos+1:]))
+	pos += uint(1 + buf[pos])
+	buf[pos] = byte(216)
+	pos += 1
+
+	buf[pos] = byte(enc.Nat(value.Last).EncodeInto(buf[pos+1:]))
+	pos += uint(1 + buf[pos])
+}
+
+func (encoder *SeqNoRangeEncoder) Encode(value *SeqNoRange) enc.Wire {
+
+	wire := make(enc.Wire, 1)
+	wire[0] = make([]byte, encoder.Length)
+	buf := wire[0]
+	encoder.EncodeInto(value, buf)
+
+	return wire
+}
+
+func (context *SeqNoRangeParsingContext) Parse(reader enc.WireView, ignoreCritical bool) (*SeqNoRange, error) {
+
+	var handled_First bool = false
+	var handled_Last bool = false
+
+	progress := -1
+	_ = progress
+
+	value := &SeqNoRange{}
+	var err error
+	var startPos int
+	for {
+		startPos = reader.Pos()
+		if startPos >= reader.Length() {
+			break
+		}
+		typ := enc.TLNum(0)
+		l := enc.TLNum(0)
+		typ, err = reader.ReadTLNum()
+		if err != nil {
+			return nil, enc.ErrFailToParse{TypeNum: 0, Err: err}
+		}
+		l, err = reader.ReadTLNum()
+		if err != nil {
+			return nil, enc.ErrFailToParse{TypeNum: 0, Err: err}
+		}
+
+		err = nil
+		if handled := false; true {
+			switch typ {
+			case 214:
+				if true {
+					handled = true
+					handled_First = true
+					value.First = uint64(0)
+					{
+						for i := 0; i < int(l); i++ {
+							x := byte(0)
+							x, err = reader.ReadByte()
+							if err != nil {
+								if err == io.EOF {
+									err = io.ErrUnexpectedEOF
+								}
+								break
+							}
+							value.First = uint64(value.First<<8) | uint64(x)
+						}
+					}
+				}
+			case 216:
+				if true {
+					handled = true
+					handled_Last = true
+					value.Last = uint64(0)
+					{
+						for i := 0; i < int(l); i++ {
+							x := byte(0)
+							x, err = reader.ReadByte()
+							if err != nil {
+								if err == io.EOF {
+									err = io.ErrUnexpectedEOF
+								}
+								break
+							}
+							value.Last = uint64(value.Last<<8) | uint64(x)
+						}
+					}
+				}
+			default:
+				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
+					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
+				}
+				handled = true
+				err = reader.Skip(int(l))
+			}
+			if err == nil && !handled {
+			}
+			if err != nil {
+				return nil, enc.ErrFailToParse{TypeNum: typ, Err: err}
+			}
+		}
+	}
+
+	startPos = reader.Pos()
+	err = nil
+
+	if !handled_First && err == nil {
+		err = enc.ErrSkipRequired{Name: "First", TypeNum: 214}
+	}
+	if !handled_Last && err == nil {
+		err = enc.ErrSkipRequired{Name: "Last", TypeNum: 216}
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return value, nil
+}
+
+func (value *SeqNoRange) Encode() enc.Wire {
+	encoder := SeqNoRangeEncoder{}
+	encoder.Init(value)
+	return encoder.Encode(value)
+}
+
+func (value *SeqNoRange) Bytes() []byte {
+	return value.Encode().Join()
+}
+
+func ParseSeqNoRange(reader enc.WireView, ignoreCritical bool) (*SeqNoRange, error) {
+	context := SeqNoRangeParsingContext{}
 	context.Init()
 	return context.Parse(reader, ignoreCritical)
 }

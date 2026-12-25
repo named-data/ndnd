@@ -18,8 +18,13 @@ type SvsPub struct {
 	SeqNum uint64
 	// IsSnapshot is true if this is a snapshot.
 	IsSnapshot bool
-	// State is the state after this publication is applied.
+	// State carries the sync vector for Checkpoint.Mark. Saving it directly
+	// does not record any completed publications.
 	State enc.Wire
+
+	// Coverage identifies the sequences represented by a snapshot. Applications
+	// can mark them processed after all of its required content is recoverable.
+	Coverage []SvsPubRange
 
 	// subcribers is the list of subscribers.
 	subcribers []func(SvsPub)
@@ -31,4 +36,12 @@ type SvsPub struct {
 // Using Content directly is more efficient whenever possible.
 func (p *SvsPub) Bytes() []byte {
 	return p.Content.Join()
+}
+
+// SvsPubRange identifies inclusive publication coverage for one publisher/boot.
+type SvsPubRange struct {
+	Publisher enc.Name
+	BootTime  uint64
+	First     uint64
+	Last      uint64
 }

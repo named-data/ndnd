@@ -2,6 +2,7 @@ package repo
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/named-data/ndnd/repo/tlv"
@@ -18,6 +19,11 @@ type RepoSvs struct {
 	client ndn.Client
 	cmd    *tlv.SyncJoin
 	svsalo *ndn_sync.SvsALO
+
+	// Protect pending jobs from publication, download, and stop callbacks.
+	blobMu sync.Mutex
+	blobs  map[string]enc.Name
+	stop   chan struct{}
 }
 
 // (AI GENERATED DESCRIPTION): Creates a new `RepoSvs` instance initialized with the given configuration, NDN client, and SyncJoin command.
@@ -26,7 +32,8 @@ func NewRepoSvs(config *Config, client ndn.Client, cmd *tlv.SyncJoin) *RepoSvs {
 		config: config,
 		client: client,
 		cmd:    cmd,
-		svsalo: nil,
+		blobs:  make(map[string]enc.Name),
+		stop:   make(chan struct{}),
 	}
 }
 
@@ -67,10 +74,23 @@ func (r *RepoSvs) Start() (err error) {
 		multicastPrefix = r.cmd.MulticastPrefix.Name
 	}
 
+	pending, err := r.readBlobJobs()
+	if err != nil {
+		return err
+	}
+
+	initial := r.readState()
+	checkpoint, err := ndn_sync.NewCheckpoint(initial, r.commitState)
+	if err != nil {
+		return err
+	}
+
 	// Start SVS ALO
 	r.svsalo, err = ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 		Name:         enc.Name{enc.NewKeywordComponent("repo")}, // unused
-		InitialState: r.readState(),
+		InitialState: initial,
+		Unordered:    true,
+		TryStore:     true,
 		Svs: ndn_sync.SvSyncOpts{
 			Client:            r.client,
 			GroupPrefix:       r.cmd.Group.Name,
@@ -110,7 +130,12 @@ func (r *RepoSvs) Start() (err error) {
 			r.processIncomingPub(pub.Content)
 		}
 
-		r.commitState(pub.State)
+		// Stop may have interrupted a pending job write.
+		if !r.stopped() {
+			if err := checkpoint.Mark(pub); err != nil {
+				log.Error(r, "Failed to save ALO state", "err", err)
+			}
+		}
 	})
 
 	// This covers both the sync prefix and all producers' data prefixes.
@@ -135,6 +160,9 @@ func (r *RepoSvs) Start() (err error) {
 	if err = r.svsalo.Start(); err != nil {
 		return err
 	}
+	for _, name := range pending {
+		go r.fetchBlob(name)
+	}
 
 	return nil
 }
@@ -142,6 +170,13 @@ func (r *RepoSvs) Start() (err error) {
 // (AI GENERATED DESCRIPTION): Stops the repository’s SVS service by withdrawing its group and optional multicast prefixes from the NDN client and stopping the underlying SVS ALO component.
 func (r *RepoSvs) Stop() (err error) {
 	log.Info(r, "Stopping SVS")
+	r.blobMu.Lock()
+	if r.stopped() {
+		r.blobMu.Unlock()
+		return nil
+	}
+	close(r.stop)
+	r.blobMu.Unlock()
 	if r.svsalo == nil {
 		return nil
 	}
@@ -162,10 +197,19 @@ func (r *RepoSvs) Stop() (err error) {
 	return nil
 }
 
-// (AI GENERATED DESCRIPTION): Stores the supplied state as a data packet in the client store under the group name suffixed with the "alo-state" keyword component.
-func (r *RepoSvs) commitState(state enc.Wire) {
+func (r *RepoSvs) stopped() bool {
+	select {
+	case <-r.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// commitState saves the ALO resume state for this group.
+func (r *RepoSvs) commitState(state enc.Wire) error {
 	name := r.cmd.Group.Name.Append(enc.NewKeywordComponent("alo-state"))
-	r.client.Store().Put(name, state.Join())
+	return r.client.Store().Put(name, state.Join())
 }
 
 // (AI GENERATED DESCRIPTION): Retrieves the repository group’s stored state wire by appending the “alo-state” component to its name; returns the wire wrapped in `enc.Wire` if present, otherwise returns `nil`.
@@ -186,29 +230,12 @@ func (r *RepoSvs) processIncomingPub(w enc.Wire) {
 	}
 
 	if cmd.BlobFetch != nil && cmd.BlobFetch.Name != nil {
-		r.processBlobFetch(cmd.BlobFetch.Name.Name)
+		// Only the local job write must succeed before saving ALO progress.
+		name := cmd.BlobFetch.Name.Name
+		r.retryBlob(name, func() error { return r.processBlobFetch(name) })
 	} else if cmd.BlobFetch != nil && len(cmd.BlobFetch.Data) > 0 {
 		r.processBlobStore(cmd.BlobFetch.Data)
 	}
-}
-
-// processBlobFetch processes a BlobFetch command.
-func (r *RepoSvs) processBlobFetch(name enc.Name) {
-	if !r.cmd.Group.Name.IsPrefix(name) {
-		log.Warn(r, "Ignoring BlobFetch outside group", "name", name)
-		return
-	}
-
-	// TODO: retry fetching if failed, even across restarts
-	// TODO: do not fetch blobs that are too large
-	// TODO: do not fetch blobs that are already stored (though this shouldn't happen)
-	r.client.Consume(name, func(status ndn.ConsumeState) {
-		if status.Error() != nil {
-			log.Warn(r, "BlobFetch error", "err", status.Error(), "name", name)
-			return
-		}
-		log.Info(r, "BlobFetch success", "name", name)
-	})
 }
 
 // processBlobStore directly stores data from the BlobFetch command.
@@ -221,14 +248,13 @@ func (r *RepoSvs) processBlobStore(data [][]byte) {
 		}
 		name := data.Name()
 
-		if !r.cmd.Group.Name.IsPrefix(name) {
-			log.Warn(r, "Ignoring BlobFetch store outside group", "name", name)
+		if !r.cmd.Group.Name.IsPrefix(name) || name.Equal(r.blobJobsName()) {
+			log.Warn(r, "Ignoring invalid BlobFetch store name", "name", name)
 			continue
 		}
 
-		if err := r.client.Store().Put(name, w); err != nil {
-			log.Warn(r, "BlobFetch store failed to store data", "err", err)
-			continue
+		if !r.retryBlob(name, func() error { return r.client.Store().Put(name, w) }) {
+			return
 		}
 
 		log.Info(r, "BlobFetch store success", "name", name)
