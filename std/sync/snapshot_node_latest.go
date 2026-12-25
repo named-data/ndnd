@@ -128,7 +128,8 @@ func (s *SnapshotNodeLatest) fetchSnap(node enc.Name, boot uint64) {
 					s.handleSnap(node, boot, cstate)
 				})
 			} else {
-				s.handleSnap(node, boot, cstate)
+				// Keep snapshot delivery off the engine goroutine.
+				go s.handleSnap(node, boot, cstate)
 			}
 		},
 	})
