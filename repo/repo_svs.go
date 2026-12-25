@@ -67,10 +67,18 @@ func (r *RepoSvs) Start() (err error) {
 		multicastPrefix = r.cmd.MulticastPrefix.Name
 	}
 
+	initial := r.readState()
+	checkpoint, err := ndn_sync.NewCheckpoint(initial, r.commitState)
+	if err != nil {
+		return err
+	}
+
 	// Start SVS ALO
 	r.svsalo, err = ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{
 		Name:         enc.Name{enc.NewKeywordComponent("repo")}, // unused
-		InitialState: r.readState(),
+		InitialState: initial,
+		Unordered:    true,
+		TryStore:     true,
 		Svs: ndn_sync.SvSyncOpts{
 			Client:            r.client,
 			GroupPrefix:       r.cmd.Group.Name,
@@ -110,7 +118,9 @@ func (r *RepoSvs) Start() (err error) {
 			r.processIncomingPub(pub.Content)
 		}
 
-		r.commitState(pub.State)
+		if err := checkpoint.Mark(pub); err != nil {
+			log.Error(r, "Failed to save ALO state", "err", err)
+		}
 	})
 
 	// This covers both the sync prefix and all producers' data prefixes.
@@ -162,10 +172,10 @@ func (r *RepoSvs) Stop() (err error) {
 	return nil
 }
 
-// (AI GENERATED DESCRIPTION): Stores the supplied state as a data packet in the client store under the group name suffixed with the "alo-state" keyword component.
-func (r *RepoSvs) commitState(state enc.Wire) {
+// commitState saves the ALO resume state for this group.
+func (r *RepoSvs) commitState(state enc.Wire) error {
 	name := r.cmd.Group.Name.Append(enc.NewKeywordComponent("alo-state"))
-	r.client.Store().Put(name, state.Join())
+	return r.client.Store().Put(name, state.Join())
 }
 
 // (AI GENERATED DESCRIPTION): Retrieves the repository group’s stored state wire by appending the “alo-state” component to its name; returns the wire wrapped in `enc.Wire` if present, otherwise returns `nil`.

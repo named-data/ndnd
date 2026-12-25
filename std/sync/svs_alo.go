@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"errors"
 	gosync "sync"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 type SvsALO struct {
 	// opts is the configuration options.
 	opts SvsAloOpts
+	// delivery holds shared fetch scheduling and shutdown state.
+	delivery *aloDelivery
 	// svs is the underlying Sync Transport.
 	svs *SvSync
 	// client is the object client.
@@ -57,6 +60,13 @@ type SvsAloOpts struct {
 	// concurrently for a single publisher (default 10)
 	MaxPipelineSize uint64
 
+	// Unordered delivers validated publications without waiting for earlier sequences.
+	// SnapshotNodeLatest is not supported: it discards old boot histories.
+	Unordered bool
+
+	// TryStore checks local storage for publication and history snapshot segments.
+	TryStore bool
+
 	// MulticastPrefix is a prefix to prepend to Sync Interests
 	MulticastPrefix enc.Name
 }
@@ -85,6 +95,19 @@ func NewSvsALO(opts SvsAloOpts) (*SvsALO, error) {
 
 		onError:     func(err error) { log.Warn(nil, err.Error()) },
 		onPublisher: nil,
+	}
+
+	if s.opts.Unordered {
+		if _, latest := s.opts.Snapshot.(*SnapshotNodeLatest); latest {
+			return nil, errors.New(
+				"unordered delivery requires retained publication history, not SnapshotNodeLatest",
+			)
+		}
+	}
+
+	s.delivery = &aloDelivery{
+		bootIndex: make(map[string]int),
+		done:      make(chan struct{}),
 	}
 
 	// Default options
@@ -146,6 +169,7 @@ func NewSvsALO(opts SvsAloOpts) (*SvsALO, error) {
 	}
 	if history, ok := s.opts.Snapshot.(*SnapshotNodeHistory); ok {
 		history.OnCertExpired = s.opts.Svs.OnCertExpired
+		history.tryStore = s.opts.TryStore
 	}
 
 	return s, nil
@@ -201,6 +225,9 @@ func (s *SvsALO) Start() error {
 
 // Stop stops the SvsALO instance.
 func (s *SvsALO) Stop() error {
+	s.mutex.Lock()
+	s.stopDelivery()
+	s.mutex.Unlock()
 	s.stop <- struct{}{}
 	s.svs.Stop()
 	return nil
@@ -249,7 +276,7 @@ func (s *SvsALO) SubscribePublisher(prefix enc.Name, callback func(SvsPub)) erro
 	// Trigger a fetch for all known producers matching this prefix.
 	for node := range s.state.Iter() {
 		if prefix.IsPrefix(node) {
-			s.consumeCheck(node)
+			s.scheduleFetches(node)
 		}
 	}
 
@@ -269,6 +296,11 @@ func (s *SvsALO) UnsubscribePublisher(prefix enc.Name) {
 // run is the main loop for the SvsALO instance.
 // Only this thread has interaction with the application.
 func (s *SvsALO) run() {
+	defer func() {
+		s.mutex.Lock()
+		s.stopDelivery()
+		s.mutex.Unlock()
+	}()
 	for {
 		select {
 		case <-s.stop:
@@ -299,9 +331,9 @@ func (s *SvsALO) onSvsUpdate(update SvSyncUpdate) {
 	// Update the latest known state.
 	hash := update.Name.TlvStr()
 	entry := s.state.Get(hash, update.Boot)
-	entry.Latest = update.High
+	entry.Latest = max(entry.Latest, update.High)
 	s.state.Set(hash, update.Boot, entry)
 
 	// Check if we want to queue new fetch for this update.
-	s.consumeCheck(update.Name)
+	s.scheduleFetches(update.Name)
 }
