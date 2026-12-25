@@ -1,0 +1,7 @@
+#site: "test"
+#KEY: "KEY"/_/_/_
+#root: #site/#KEY
+#user: #site/user/#KEY <= #root
+#command: #site/user/"32=repo" <= #user
+#repo: #site/"repo"/#KEY <= #root
+#response: #site/"repo"/"32=cmd"/_ <= #repo
