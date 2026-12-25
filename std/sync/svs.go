@@ -22,6 +22,7 @@ type SvSync struct {
 
 	running atomic.Bool
 	stop    chan struct{}
+	loop    sync.WaitGroup
 	ticker  *time.Ticker
 
 	mutex  sync.Mutex
@@ -163,6 +164,7 @@ func (s *SvSync) Start() (err error) {
 		return err
 	}
 
+	s.loop.Add(1)
 	go s.main()
 
 	return nil
@@ -170,6 +172,7 @@ func (s *SvSync) Start() (err error) {
 
 // (AI GENERATED DESCRIPTION): Runs the SvSync event loop: it performs the initial sync (or passive load), registers periodic timer ticks and face‑up callbacks, processes received state vectors, and exits cleanly when signalled to stop.
 func (s *SvSync) main() {
+	defer s.loop.Done()
 	// Cleanup on exit
 	defer s.o.Client.Engine().DetachHandler(s.prefix)
 
@@ -209,6 +212,7 @@ func (s *SvSync) Stop() error {
 	s.ticker.Stop()
 	s.persistPassiveWires()
 	s.stop <- struct{}{}
+	s.loop.Wait() // Wait for handler detachment before a subsequent Start.
 	return nil
 }
 
