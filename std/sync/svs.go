@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	rand "math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,9 @@ func NewSvSync(opts SvSyncOpts) *SvSync {
 		opts.SyncDataName = opts.GroupPrefix
 	}
 
+	// Concurrent sends must not append versions or digests into shared name buffers.
+	opts.SyncDataName = slices.Clip(opts.SyncDataName)
+
 	return &SvSync{
 		o: opts,
 
@@ -136,7 +140,7 @@ func NewSvSync(opts SvSyncOpts) *SvSync {
 		mutex:  sync.Mutex{},
 		state:  initialState,
 		mtime:  make(map[string]time.Time),
-		prefix: opts.GroupPrefix.Append(enc.NewVersionComponent(SvSyncVersion)),
+		prefix: slices.Clip(opts.GroupPrefix.Append(enc.NewVersionComponent(SvSyncVersion))),
 
 		suppress: false,
 		merge:    NewSvMap[uint64](0),
