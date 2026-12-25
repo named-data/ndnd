@@ -194,6 +194,10 @@ func (s *rrSegFetcher) check() {
 			// update window parameters
 			seg = uint64(state.wnd.Pending)
 			state.wnd.Pending++
+
+			if state.args.TryStore && s.tryStore(state, seg) {
+				continue
+			}
 		}
 
 		// build interest
@@ -231,6 +235,26 @@ func (s *rrSegFetcher) check() {
 		// increment outstanding interest count
 		s.incrementOutstanding()
 	}
+}
+
+// tryStore checks the first attempt only. Retransmissions use the network.
+func (s *rrSegFetcher) tryStore(state *ConsumeState, seg uint64) bool {
+	name := state.fetchName.Append(enc.NewSegmentComponent(seg))
+	local := readStore(s.client.store, name, false)
+	if local == nil || !local.Data.Name().Equal(name) {
+		return false
+	}
+
+	s.incrementOutstanding()
+	s.client.engine.Post(func() {
+		s.decrementOutstanding()
+		if state.IsComplete() {
+			s.check()
+			return
+		}
+		s.handleData(*local, state, true)
+	})
+	return true
 }
 
 // handleResult is called when the result for an interest is ready.
@@ -271,7 +295,7 @@ func (s *rrSegFetcher) handleResult(args ndn.ExpressCallbackArgs, state *Consume
 		}
 
 	case ndn.InterestResultData: // data is successfully retrieved
-		s.handleData(args, state)
+		s.handleData(args, state, false)
 		s.window.HandleSignal(cong.SigData)
 
 	default: // treat as irrecoverable error for now
@@ -284,14 +308,17 @@ func (s *rrSegFetcher) handleResult(args ndn.ExpressCallbackArgs, state *Consume
 // handleData is called when the interest result is processed and the data is ready to be validated.
 // It is necessary that this function be called only from one goroutine - the engine.
 // The notable exception here is when there is a timeout, which has a separate goroutine.
-func (s *rrSegFetcher) handleData(args ndn.ExpressCallbackArgs, state *ConsumeState) {
+func (s *rrSegFetcher) handleData(args ndn.ExpressCallbackArgs, state *ConsumeState, fromStore bool) {
 	s.client.ValidateExt(ndn.ValidateExtArgs{
 		Data:          args.Data,
 		RawData:       args.RawData,
 		SigCovered:    args.SigCovered,
 		OnCertExpired: state.args.OnCertExpired,
 		Callback: func(valid bool, err error) {
-			if !valid {
+			if !valid && fromStore {
+				// The store may contain packets saved before validation.
+				s.enqueueForRetransmission(state, args.Data.Name().At(-1).NumberVal(), s.maxRetries)
+			} else if !valid {
 				state.finalizeError(fmt.Errorf("%w: validate seg failed: %w", ndn.ErrSecurity, err))
 			} else {
 				s.handleValidatedData(args, state)
