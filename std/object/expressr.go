@@ -24,23 +24,9 @@ func ExpressR(engine ndn.Engine, args ndn.ExpressRArgs) {
 
 	// Try local store if available
 	if args.TryStore != nil {
-		bytes, err := args.TryStore.Get(args.Name, args.Config.CanBePrefix)
-		if bytes != nil && err == nil {
-			wire := enc.Wire{bytes}
-			data, sigCov, err := spec.Spec{}.ReadData(enc.NewWireView(wire))
-			if err == nil {
-				// Callback should always be called on the engine goroutine
-				engine.Post(func() {
-					args.Callback(ndn.ExpressCallbackArgs{
-						Result:     ndn.InterestResultData,
-						Data:       data,
-						RawData:    wire,
-						SigCovered: sigCov,
-						IsLocal:    true,
-					})
-				})
-				return
-			}
+		if local := readStore(args.TryStore, args.Name, args.Config.CanBePrefix); local != nil {
+			engine.Post(func() { args.Callback(*local) })
+			return
 		}
 
 		// Try the store only once
@@ -82,5 +68,27 @@ func ExpressR(engine ndn.Engine, args ndn.ExpressRArgs) {
 	if err != nil {
 		finalizeError(err)
 		return
+	}
+}
+
+func readStore(store ndn.Store, name enc.Name, canBePrefix bool) *ndn.ExpressCallbackArgs {
+	if store == nil {
+		return nil
+	}
+	raw, err := store.Get(name, canBePrefix)
+	if err != nil || raw == nil {
+		return nil
+	}
+	wire := enc.Wire{raw}
+	data, sigCov, err := spec.Spec{}.ReadData(enc.NewWireView(wire))
+	if err != nil {
+		return nil
+	}
+	return &ndn.ExpressCallbackArgs{
+		Result:     ndn.InterestResultData,
+		Data:       data,
+		RawData:    wire,
+		SigCovered: sigCov,
+		IsLocal:    true,
 	}
 }
