@@ -61,13 +61,22 @@ func (c *Client) consumeObject(state *ConsumeState) {
 			return
 		}
 
-		// if metadata fetching is disabled, just attempt to fetch one segment
-		// with the prefix, then get the versioned name from the segment.
+		// Without RDR, discover the version from a validated Data packet.
 		if state.args.NoMetadata {
 			c.fetchDataByPrefix(name, state.args.TryStore, state.args.OnCertExpired,
 				func(data ndn.Data, err error) {
 					if err != nil {
 						state.finalizeError(err)
+						return
+					}
+					// A direct version without a segment is already the whole object.
+					if n := data.Name(); len(n) == len(name)+1 && n.At(-1).IsVersion() {
+						state.fetchName = n.Clone()
+						state.content = enc.Wire{data.Content().Join()}
+						state.segCnt, state.wnd.Fetching = 1, 1
+						if !state.complete.Swap(true) {
+							state.args.Callback(state)
+						}
 						return
 					}
 					meta, err := extractSegMetadata(data)

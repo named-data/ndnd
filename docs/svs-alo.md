@@ -310,3 +310,31 @@ Implementation references:
 - [Checkpoint helper](../std/sync/svs_checkpoint.go).
 - [Initial state and validation](../std/sync/svs_alo_initial_state.go).
 - [Publication metadata](../std/sync/svs_pub.go).
+
+### Discovering an object at a repository
+
+For an Interest with both `CanBePrefix` and `MustBeFresh`, the repository
+looks for stored Data named `<prefix>/<Version>` or
+`<prefix>/<Version>/<Segment>`. It compares canonical numeric versions
+across both forms and returns the original signed packet. For a segmented
+version it prefers segment zero and otherwise returns a stored segment of
+that version. A version-qualified request stays at that version.
+
+For example, a request for `/report` returns `/report/v=256` ahead of
+`/report/v=255/seg=0`. If the only newer packet is `/report/v=257/seg=4`,
+that packet wins even if segments zero through three are missing. Discovery
+does not inspect FinalBlockID or check completeness. The consumer can fetch
+the remaining segments using the discovered version.
+
+The repository keeps its existing storage policy. Inline BlobFetch can
+store unsegmented Data. The receive hook still handles version/child names.
+An updated object client using `NoMetadata` can consume a direct version
+in the discovery reply. Older segment-only clients need their existing
+prefixes to keep serving segmented versions.
+
+The lookup uses the Data name alone. It requires no RDR metadata and has
+no packet-type exceptions. If neither direct form matches, the repo uses
+ordinary prefix matching, which can return a nested name such as a CertList.
+Other flag combinations and local store lookups keep their usual behavior.
+The result describes local repository state. Another replica or an intervening
+cache may return a different version.
