@@ -58,6 +58,9 @@ type BlobFetch struct {
 	Name *spec.NameContainer `tlv:"0x1B8"`
 	//+field:sequence:[]byte:binary:[]byte
 	Data [][]byte `tlv:"0x1BA"`
+	// Optional locator for Name. Omit for ordinary routing and inline Data.
+	//+field:struct:spec.NameContainer
+	ForwardingHint *spec.NameContainer `tlv:"0x1BC"`
 }
 
 type SecurityConfigObject struct {

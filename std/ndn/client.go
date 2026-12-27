@@ -116,6 +116,8 @@ type ConsumeState interface {
 
 // ConsumeExtArgs are arguments for the ConsumeExt API.
 type ConsumeExtArgs struct {
+	// ForwardingHint routes discovery and segment Interests for this object.
+	ForwardingHint []enc.Name
 	// Name is the name of the object to consume.
 	Name enc.Name
 	// Try the local store to get the object.

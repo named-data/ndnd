@@ -122,6 +122,25 @@ information to finish the work later. For example, repo saves a pending
 BlobFetch job before marking the command. A failed download remains a
 separate job across restarts.
 
+A named BlobFetch can include one optional ForwardingHint (experimental
+non-critical TLV 0x1BC containing a Name). Use a prefix below the Sync
+group where the named object can be served. This can be a different peer
+from the command publisher. When pointing to your own prefix, make the
+complete object available there before publishing. The repo never infers
+a locator from the Sync publisher, including during history replay.
+Missing or out-of-scope hints use ordinary routing. The object name must
+still be in the group. Inline Data needs no hint. Older repos ignore the
+field, so upgrade the repo before relying on hint-only delivery.
+
+The repo saves an accepted hint with the pending name before marking the
+publication. Restored jobs and live jobs use the same retry loop. The first
+attempt uses the hint for discovery and every segment, including segment
+retransmissions. If a download fails, the next attempt uses ordinary routing.
+Attempts alternate until success or shutdown. A later valid hint for the same
+pending object replaces the stored hint without starting another download.
+An absent or invalid hint cannot clear an existing one. Cleanup retries only
+the pending-list write. Certificate routing and validation remain unchanged.
+
 Callers must serialize `Mark` calls on the same checkpoint. The example
 above does this by calling `Mark` directly in the ALO subscriber. If workers
 process publications concurrently, send completed publications to one
