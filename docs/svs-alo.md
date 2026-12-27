@@ -122,6 +122,25 @@ information to finish the work later. For example, repo saves a pending
 BlobFetch job before marking the command. A failed download remains a
 separate job across restarts.
 
+A named BlobFetch can include one optional ForwardingHint (experimental
+non-critical TLV 0x1BC containing a Name). Use a prefix below the Sync
+group where the named object can be served. This can be a different peer
+from the command publisher. When pointing to your own prefix, make the
+complete object available there before publishing. The repo never infers
+a locator from the Sync publisher, including during history replay.
+Missing or out-of-scope hints use ordinary routing. The object name must
+still be in the group. Inline Data needs no hint. Older repos ignore the
+field, so upgrade the repo before relying on hint-only delivery.
+
+The repo saves an accepted hint with the pending name before marking the
+publication. Restored jobs and live jobs use the same retry loop. The first
+attempt uses the hint for discovery and every segment, including segment
+retransmissions. If a download fails, the next attempt uses ordinary routing.
+Attempts alternate until success or shutdown. A later valid hint for the same
+pending object replaces the stored hint without starting another download.
+An absent or invalid hint cannot clear an existing one. Cleanup retries only
+the pending-list write. Certificate routing and validation remain unchanged.
+
 Callers must serialize `Mark` calls on the same checkpoint. The example
 above does this by calling `Mark` directly in the ALO subscriber. If workers
 process publications concurrently, send completed publications to one
@@ -310,3 +329,31 @@ Implementation references:
 - [Checkpoint helper](../std/sync/svs_checkpoint.go).
 - [Initial state and validation](../std/sync/svs_alo_initial_state.go).
 - [Publication metadata](../std/sync/svs_pub.go).
+
+### Discovering an object at a repository
+
+For an Interest with both `CanBePrefix` and `MustBeFresh`, the repository
+looks for stored Data named `<prefix>/<Version>` or
+`<prefix>/<Version>/<Segment>`. It compares canonical numeric versions
+across both forms and returns the original signed packet. For a segmented
+version it prefers segment zero and otherwise returns a stored segment of
+that version. A version-qualified request stays at that version.
+
+For example, a request for `/report` returns `/report/v=256` ahead of
+`/report/v=255/seg=0`. If the only newer packet is `/report/v=257/seg=4`,
+that packet wins even if segments zero through three are missing. Discovery
+does not inspect FinalBlockID or check completeness. The consumer can fetch
+the remaining segments using the discovered version.
+
+The repository keeps its existing storage policy. Inline BlobFetch can
+store unsegmented Data. The receive hook still handles version/child names.
+An updated object client using `NoMetadata` can consume a direct version
+in the discovery reply. Older segment-only clients need their existing
+prefixes to keep serving segmented versions.
+
+The lookup uses the Data name alone. It requires no RDR metadata and has
+no packet-type exceptions. If neither direct form matches, the repo uses
+ordinary prefix matching, which can return a nested name such as a CertList.
+Other flag combinations and local store lookups keep their usual behavior.
+The result describes local repository state. Another replica or an intervening
+cache may return a different version.

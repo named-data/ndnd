@@ -203,8 +203,9 @@ func (s *rrSegFetcher) check() {
 		// build interest
 		name := state.fetchName.Append(enc.NewSegmentComponent(seg))
 		config := &ndn.InterestConfig{
-			MustBeFresh: false,
-			Nonce:       utils.ConvertNonce(s.client.engine.Timer().Nonce()), // new nonce for each call
+			MustBeFresh:    false,
+			ForwardingHint: state.args.ForwardingHint,
+			Nonce:          utils.ConvertNonce(s.client.engine.Timer().Nonce()), // new nonce for each call
 		}
 		log.Debug(nil, "Building interest", "name", name, "config", config)
 		interest, err := s.client.Engine().Spec().MakeInterest(name, config, nil, nil)

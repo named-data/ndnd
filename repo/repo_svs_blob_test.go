@@ -29,14 +29,14 @@ func TestBlobJobsRestart(t *testing.T) {
 	}
 	r := session()
 	r.blobMu.Lock()
-	r.blobs[name.TlvStr()] = name
+	r.blobs[name.TlvStr()] = blobJob{name: name}
 	err = r.saveBlobJobs()
 	r.blobMu.Unlock()
 	require.NoError(t, err)
 	restarted := session()
 	jobs, err := restarted.readBlobJobs()
 	require.NoError(t, err)
-	require.Equal(t, []enc.Name{name}, jobs)
+	require.Equal(t, []blobJob{{name: name}}, jobs)
 	require.NoError(t, restarted.finishBlob(name))
 	jobs, err = session().readBlobJobs()
 	require.NoError(t, err)

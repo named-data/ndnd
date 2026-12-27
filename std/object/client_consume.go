@@ -28,6 +28,10 @@ func (c *Client) Consume(name enc.Name, callback func(status ndn.ConsumeState)) 
 func (c *Client) ConsumeExt(args ndn.ConsumeExtArgs) {
 	// clone the name for good measure
 	args.Name = args.Name.Clone()
+	args.ForwardingHint = slices.Clone(args.ForwardingHint)
+	for i, hint := range args.ForwardingHint {
+		args.ForwardingHint[i] = hint.Clone()
+	}
 
 	// create new consume state
 	c.consumeObject(&ConsumeState{
@@ -61,13 +65,22 @@ func (c *Client) consumeObject(state *ConsumeState) {
 			return
 		}
 
-		// if metadata fetching is disabled, just attempt to fetch one segment
-		// with the prefix, then get the versioned name from the segment.
+		// Without RDR, discover the version from a validated Data packet.
 		if state.args.NoMetadata {
-			c.fetchDataByPrefix(name, state.args.TryStore, state.args.OnCertExpired,
+			c.fetchDataByPrefix(state.args,
 				func(data ndn.Data, err error) {
 					if err != nil {
 						state.finalizeError(err)
+						return
+					}
+					// A direct version without a segment is already the whole object.
+					if n := data.Name(); len(n) == len(name)+1 && n.At(-1).IsVersion() {
+						state.fetchName = n.Clone()
+						state.content = enc.Wire{data.Content().Join()}
+						state.segCnt, state.wnd.Fetching = 1, 1
+						if !state.complete.Swap(true) {
+							state.args.Callback(state)
+						}
 						return
 					}
 					meta, err := extractSegMetadata(data)
@@ -81,7 +94,7 @@ func (c *Client) consumeObject(state *ConsumeState) {
 		}
 
 		// fetch RDR metadata for this object
-		c.fetchMetadata(name, state.args.TryStore, state.args.OnCertExpired,
+		c.fetchMetadata(state.args,
 			func(meta *rdr.MetaData, err error) {
 				if err != nil {
 					state.finalizeError(err)
@@ -105,21 +118,21 @@ func (c *Client) consumeObjectWithMeta(state *ConsumeState, meta *rdr.MetaData) 
 
 // fetchMetadata gets the RDR metadata for an object with a given name
 func (c *Client) fetchMetadata(
-	name enc.Name,
-	tryStore bool,
-	onCertExpired ndn.CertExpiredCallback,
+	opts ndn.ConsumeExtArgs,
 	callback func(meta *rdr.MetaData, err error),
 ) {
+	name := opts.Name
 	log.Debug(c, "Fetching object metadata", "name", name)
 	c.ExpressR(ndn.ExpressRArgs{
 		Name: name.Append(enc.NewKeywordComponent(rdr.MetadataKeyword)),
 		Config: &ndn.InterestConfig{
-			CanBePrefix: true,
-			MustBeFresh: true,
-			Lifetime:    optional.Some(time.Millisecond * 1000),
+			ForwardingHint: opts.ForwardingHint,
+			CanBePrefix:    true,
+			MustBeFresh:    true,
+			Lifetime:       optional.Some(time.Millisecond * 1000),
 		},
 		Retries:  3, // TODO: configurable
-		TryStore: utils.If(tryStore, c.store, nil),
+		TryStore: utils.If(opts.TryStore, c.store, nil),
 		Callback: func(args ndn.ExpressCallbackArgs) {
 			if args.Result == ndn.InterestResultError {
 				callback(nil, fmt.Errorf("%w: fetch metadata failed: %w", ndn.ErrNetwork, args.Error))
@@ -134,7 +147,7 @@ func (c *Client) fetchMetadata(
 				Data:          args.Data,
 				RawData:       args.RawData,
 				SigCovered:    args.SigCovered,
-				OnCertExpired: onCertExpired,
+				OnCertExpired: opts.OnCertExpired,
 				Callback: func(valid bool, err error) {
 					// validate with trust config
 					if !valid {
@@ -161,21 +174,21 @@ func (c *Client) fetchMetadata(
 
 // fetchWithPrefix gets any fresh data with a given prefix
 func (c *Client) fetchDataByPrefix(
-	name enc.Name,
-	tryStore bool,
-	onCertExpired ndn.CertExpiredCallback,
+	opts ndn.ConsumeExtArgs,
 	callback func(data ndn.Data, err error),
 ) {
+	name := opts.Name
 	log.Debug(c, "Fetching data with prefix", "name", name)
 	c.ExpressR(ndn.ExpressRArgs{
 		Name: name,
 		Config: &ndn.InterestConfig{
-			CanBePrefix: true,
-			MustBeFresh: true,
-			Lifetime:    optional.Some(time.Millisecond * 1000),
+			ForwardingHint: opts.ForwardingHint,
+			CanBePrefix:    true,
+			MustBeFresh:    true,
+			Lifetime:       optional.Some(time.Millisecond * 1000),
 		},
 		Retries:  3, // TODO: configurable
-		TryStore: utils.If(tryStore, c.store, nil),
+		TryStore: utils.If(opts.TryStore, c.store, nil),
 		Callback: func(args ndn.ExpressCallbackArgs) {
 			if args.Result == ndn.InterestResultError {
 				callback(nil, fmt.Errorf("%w: fetch by prefix failed: %w", ndn.ErrNetwork, args.Error))
@@ -190,7 +203,7 @@ func (c *Client) fetchDataByPrefix(
 				Data:          args.Data,
 				RawData:       args.RawData,
 				SigCovered:    args.SigCovered,
-				OnCertExpired: onCertExpired,
+				OnCertExpired: opts.OnCertExpired,
 				Callback: func(valid bool, err error) {
 					if !valid {
 						callback(nil, fmt.Errorf("%w: validate by prefix failed: %w", ndn.ErrSecurity, err))
