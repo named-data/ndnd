@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	rand "math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,7 @@ type SvSync struct {
 
 	running atomic.Bool
 	stop    chan struct{}
+	loop    sync.WaitGroup
 	ticker  *time.Ticker
 
 	mutex  sync.Mutex
@@ -126,6 +128,9 @@ func NewSvSync(opts SvSyncOpts) *SvSync {
 		opts.SyncDataName = opts.GroupPrefix
 	}
 
+	// Concurrent sends must not append versions or digests into shared name buffers.
+	opts.SyncDataName = slices.Clip(opts.SyncDataName)
+
 	return &SvSync{
 		o: opts,
 
@@ -136,7 +141,7 @@ func NewSvSync(opts SvSyncOpts) *SvSync {
 		mutex:  sync.Mutex{},
 		state:  initialState,
 		mtime:  make(map[string]time.Time),
-		prefix: opts.GroupPrefix.Append(enc.NewVersionComponent(SvSyncVersion)),
+		prefix: slices.Clip(opts.GroupPrefix.Append(enc.NewVersionComponent(SvSyncVersion))),
 
 		suppress: false,
 		merge:    NewSvMap[uint64](0),
@@ -171,6 +176,7 @@ func (s *SvSync) Start() (err error) {
 		return err
 	}
 
+	s.loop.Add(1)
 	go s.main()
 
 	return nil
@@ -178,6 +184,7 @@ func (s *SvSync) Start() (err error) {
 
 // (AI GENERATED DESCRIPTION): Runs the SvSync event loop: it performs the initial sync (or passive load), registers periodic timer ticks and face‑up callbacks, processes received state vectors, and exits cleanly when signalled to stop.
 func (s *SvSync) main() {
+	defer s.loop.Done()
 	// Cleanup on exit
 	defer s.o.Client.Engine().DetachHandler(s.prefix)
 
@@ -217,6 +224,7 @@ func (s *SvSync) Stop() error {
 	s.ticker.Stop()
 	s.persistPassiveWires()
 	s.stop <- struct{}{}
+	s.loop.Wait() // Wait for handler detachment before a subsequent Start.
 	return nil
 }
 

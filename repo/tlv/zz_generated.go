@@ -933,10 +933,13 @@ type BlobFetchEncoder struct {
 	Name_encoder    spec.NameContainerEncoder
 	Data_subencoder []struct {
 	}
+	ForwardingHint_encoder spec.NameContainerEncoder
 }
 
 type BlobFetchParsingContext struct {
 	Name_context spec.NameContainerParsingContext
+
+	ForwardingHint_context spec.NameContainerParsingContext
 }
 
 func (encoder *BlobFetchEncoder) Init(value *BlobFetch) {
@@ -962,6 +965,9 @@ func (encoder *BlobFetchEncoder) Init(value *BlobFetch) {
 				_ = value
 			}
 		}
+	}
+	if value.ForwardingHint != nil {
+		encoder.ForwardingHint_encoder.Init(value.ForwardingHint)
 	}
 
 	l := uint(0)
@@ -991,6 +997,11 @@ func (encoder *BlobFetchEncoder) Init(value *BlobFetch) {
 			}
 		}
 	}
+	if value.ForwardingHint != nil {
+		l += 3
+		l += uint(enc.TLNum(encoder.ForwardingHint_encoder.Length).EncodingLength())
+		l += encoder.ForwardingHint_encoder.Length
+	}
 	encoder.Length = l
 
 }
@@ -998,6 +1009,7 @@ func (encoder *BlobFetchEncoder) Init(value *BlobFetch) {
 func (context *BlobFetchParsingContext) Init() {
 	context.Name_context.Init()
 
+	context.ForwardingHint_context.Init()
 }
 
 func (encoder *BlobFetchEncoder) EncodeInto(value *BlobFetch, buf []byte) {
@@ -1038,6 +1050,16 @@ func (encoder *BlobFetchEncoder) EncodeInto(value *BlobFetch, buf []byte) {
 			}
 		}
 	}
+	if value.ForwardingHint != nil {
+		buf[pos] = 253
+		binary.BigEndian.PutUint16(buf[pos+1:], uint16(444))
+		pos += 3
+		pos += uint(enc.TLNum(encoder.ForwardingHint_encoder.Length).EncodeInto(buf[pos:]))
+		if encoder.ForwardingHint_encoder.Length > 0 {
+			encoder.ForwardingHint_encoder.EncodeInto(value.ForwardingHint, buf[pos:])
+			pos += encoder.ForwardingHint_encoder.Length
+		}
+	}
 }
 
 func (encoder *BlobFetchEncoder) Encode(value *BlobFetch) enc.Wire {
@@ -1054,6 +1076,7 @@ func (context *BlobFetchParsingContext) Parse(reader enc.WireView, ignoreCritica
 
 	var handled_Name bool = false
 	var handled_Data bool = false
+	var handled_ForwardingHint bool = false
 
 	progress := -1
 	_ = progress
@@ -1107,6 +1130,12 @@ func (context *BlobFetchParsingContext) Parse(reader enc.WireView, ignoreCritica
 					}
 					progress--
 				}
+			case 444:
+				if true {
+					handled = true
+					handled_ForwardingHint = true
+					value.ForwardingHint, err = context.ForwardingHint_context.Parse(reader.Delegate(int(l)), ignoreCritical)
+				}
 			default:
 				if !ignoreCritical && ((typ <= 31) || ((typ & 1) == 1)) {
 					return nil, enc.ErrUnrecognizedField{TypeNum: typ}
@@ -1130,6 +1159,9 @@ func (context *BlobFetchParsingContext) Parse(reader enc.WireView, ignoreCritica
 	}
 	if !handled_Data && err == nil {
 		// sequence - skip
+	}
+	if !handled_ForwardingHint && err == nil {
+		value.ForwardingHint = nil
 	}
 
 	if err != nil {

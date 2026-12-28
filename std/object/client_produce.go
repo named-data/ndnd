@@ -163,7 +163,15 @@ func (c *Client) Remove(name enc.Name) error {
 // onInterest looks up the store for the requested data
 func (c *Client) onInterest(args ndn.InterestHandlerArgs) {
 	// TODO: consult security if we can send this
-	wire, err := c.store.Get(args.Interest.Name(), args.Interest.CanBePrefix())
+	var wire []byte
+	var err error
+	if store, ok := c.store.(interface {
+		GetInterest(ndn.Interest) ([]byte, error)
+	}); ok {
+		wire, err = store.GetInterest(args.Interest)
+	} else {
+		wire, err = c.store.Get(args.Interest.Name(), args.Interest.CanBePrefix())
+	}
 	if err != nil || wire == nil {
 		return
 	}

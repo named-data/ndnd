@@ -14,6 +14,19 @@ import (
 	"github.com/named-data/ndnd/std/security/keychain"
 )
 
+// Only repository responses opt in to object discovery. In particular, do
+// not change prefix lookups used by the keychain or by the local store API.
+type repoStore struct{ *storage.BadgerStore }
+
+func (s repoStore) GetInterest(i ndn.Interest) ([]byte, error) {
+	if i.CanBePrefix() && i.MustBeFresh() {
+		if wire, err := s.LatestObject(i.Name()); err != nil || wire != nil {
+			return wire, err
+		}
+	}
+	return s.Get(i.Name(), i.CanBePrefix())
+}
+
 type Repo struct {
 	config *Config
 
@@ -51,10 +64,11 @@ func (r *Repo) Start() (err error) {
 	}
 
 	// Make object store database
-	r.store, err = storage.NewBadgerStore(r.config.StorageDir + "/badger")
+	db, err := storage.NewBadgerStore(r.config.StorageDir + "/badger")
 	if err != nil {
 		return err
 	}
+	r.store = repoStore{db}
 
 	// Create NDN engine
 	r.engine = engine.NewBasicEngine(engine.NewDefaultFace())

@@ -22,7 +22,7 @@ type RepoSvs struct {
 
 	// Protect pending jobs from publication, download, and stop callbacks.
 	blobMu sync.Mutex
-	blobs  map[string]enc.Name
+	blobs  map[string]blobJob
 	stop   chan struct{}
 }
 
@@ -32,7 +32,7 @@ func NewRepoSvs(config *Config, client ndn.Client, cmd *tlv.SyncJoin) *RepoSvs {
 		config: config,
 		client: client,
 		cmd:    cmd,
-		blobs:  make(map[string]enc.Name),
+		blobs:  make(map[string]blobJob),
 		stop:   make(chan struct{}),
 	}
 }
@@ -160,8 +160,8 @@ func (r *RepoSvs) Start() (err error) {
 	if err = r.svsalo.Start(); err != nil {
 		return err
 	}
-	for _, name := range pending {
-		go r.fetchBlob(name)
+	for _, job := range pending {
+		go r.fetchBlob(job.name)
 	}
 
 	return nil
@@ -232,7 +232,11 @@ func (r *RepoSvs) processIncomingPub(w enc.Wire) {
 	if cmd.BlobFetch != nil && cmd.BlobFetch.Name != nil {
 		// Only the local job write must succeed before saving ALO progress.
 		name := cmd.BlobFetch.Name.Name
-		r.retryBlob(name, func() error { return r.processBlobFetch(name) })
+		var hint enc.Name
+		if h := cmd.BlobFetch.ForwardingHint; h != nil {
+			hint = h.Name
+		}
+		r.retryBlob(name, func() error { return r.processBlobFetch(name, hint) })
 	} else if cmd.BlobFetch != nil && len(cmd.BlobFetch.Data) > 0 {
 		r.processBlobStore(cmd.BlobFetch.Data)
 	}

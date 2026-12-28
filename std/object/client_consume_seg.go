@@ -203,8 +203,9 @@ func (s *rrSegFetcher) check() {
 		// build interest
 		name := state.fetchName.Append(enc.NewSegmentComponent(seg))
 		config := &ndn.InterestConfig{
-			MustBeFresh: false,
-			Nonce:       utils.ConvertNonce(s.client.engine.Timer().Nonce()), // new nonce for each call
+			MustBeFresh:    false,
+			ForwardingHint: state.args.ForwardingHint,
+			Nonce:          utils.ConvertNonce(s.client.engine.Timer().Nonce()), // new nonce for each call
 		}
 		log.Debug(nil, "Building interest", "name", name, "config", config)
 		interest, err := s.client.Engine().Spec().MakeInterest(name, config, nil, nil)
@@ -218,6 +219,11 @@ func (s *rrSegFetcher) check() {
 
 		// build express callback function
 		callback := func(args ndn.ExpressCallbackArgs) {
+			// Timeouts run on a timer goroutine, unlike Data and Nacks.
+			if args.Result == ndn.InterestResultTimeout {
+				s.client.engine.Post(func() { s.handleResult(args, state, seg, retries) })
+				return
+			}
 			s.handleResult(args, state, seg, retries)
 		}
 
@@ -307,7 +313,6 @@ func (s *rrSegFetcher) handleResult(args ndn.ExpressCallbackArgs, state *Consume
 
 // handleData is called when the interest result is processed and the data is ready to be validated.
 // It is necessary that this function be called only from one goroutine - the engine.
-// The notable exception here is when there is a timeout, which has a separate goroutine.
 func (s *rrSegFetcher) handleData(args ndn.ExpressCallbackArgs, state *ConsumeState, fromStore bool) {
 	s.client.ValidateExt(ndn.ValidateExtArgs{
 		Data:          args.Data,
@@ -315,15 +320,21 @@ func (s *rrSegFetcher) handleData(args ndn.ExpressCallbackArgs, state *ConsumeSt
 		SigCovered:    args.SigCovered,
 		OnCertExpired: state.args.OnCertExpired,
 		Callback: func(valid bool, err error) {
-			if !valid && fromStore {
-				// The store may contain packets saved before validation.
-				s.enqueueForRetransmission(state, args.Data.Name().At(-1).NumberVal(), s.maxRetries)
-			} else if !valid {
-				state.finalizeError(fmt.Errorf("%w: validate seg failed: %w", ndn.ErrSecurity, err))
-			} else {
+			if valid {
 				s.handleValidatedData(args, state)
+				s.check()
+				return
 			}
-			s.check() // Validation may finish after handleResult checks for more segments.
+			// A certificate fetch may have timed out on a timer goroutine.
+			s.client.engine.Post(func() {
+				if fromStore {
+					// The store may contain packets saved before validation.
+					s.enqueueForRetransmission(state, args.Data.Name().At(-1).NumberVal(), s.maxRetries)
+				} else {
+					state.finalizeError(fmt.Errorf("%w: validate seg failed: %w", ndn.ErrSecurity, err))
+				}
+				s.check()
+			})
 		},
 	})
 }
