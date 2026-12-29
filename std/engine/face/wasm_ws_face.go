@@ -4,7 +4,6 @@ package face
 
 import (
 	"fmt"
-	"sync/atomic"
 	"syscall/js"
 	"time"
 
@@ -14,9 +13,9 @@ import (
 
 type WasmWsFace struct {
 	baseFace
-	url    string
-	conn   js.Value
-	closed atomic.Bool
+	url        string
+	conn       js.Value
+	disconnect func()
 }
 
 // (AI GENERATED DESCRIPTION): Creates a new Wasm WebSocket face, initializing its base face with the given local flag, setting the URL, and starting with no active connection.
@@ -35,7 +34,7 @@ func (f *WasmWsFace) String() string {
 
 // (AI GENERATED DESCRIPTION): Opens the Wasm WebSocket face, initializing the required callbacks and starting the underlying connection if it is not already running.
 func (f *WasmWsFace) Open() error {
-	if f.IsRunning() {
+	if f.disconnect != nil {
 		return nil
 	}
 
@@ -43,7 +42,6 @@ func (f *WasmWsFace) Open() error {
 		return fmt.Errorf("face callbacks are not set")
 	}
 
-	f.closed.Store(false)
 	f.reopen()
 
 	return nil
@@ -51,11 +49,11 @@ func (f *WasmWsFace) Open() error {
 
 // (AI GENERATED DESCRIPTION): Closes the WebSocket face by marking it as closed, shutting down the underlying JavaScript connection, and clearing the connection reference.
 func (f *WasmWsFace) Close() error {
-	if f.setStateClosed() {
-		f.closed.Store(true)
-		f.conn.Call("close")
-		f.conn = js.Null()
+	f.setStateClosed()
+	if f.disconnect != nil {
+		f.disconnect()
 	}
+	f.conn = js.Null()
 
 	return nil
 }
@@ -72,38 +70,45 @@ func (f *WasmWsFace) Send(pkt enc.Wire) error {
 	return nil
 }
 
-// (AI GENERATED DESCRIPTION): Reestablishes the WebSocket connection by creating a new socket, attaching handlers for message, open, error, and close events, and scheduling automatic reconnects on failure, but only if the face is neither closed nor already running.
 func (f *WasmWsFace) reopen() {
-	if f.closed.Load() || f.IsRunning() {
-		return
-	}
-
 	// It seems now Go cannot handle exceptions thrown by JS
 	conn := js.Global().Get("WebSocket").New(f.url)
 	conn.Set("binaryType", "arraybuffer")
+	f.conn = conn
 
-	conn.Call("addEventListener", "message", js.FuncOf(f.receive))
-	conn.Call("addEventListener", "open", js.FuncOf(func(this js.Value, args []js.Value) any {
-		f.conn = conn
+	onMessage := js.FuncOf(f.receive)
+	onOpen := js.FuncOf(func(this js.Value, args []js.Value) any {
 		f.setStateUp()
 		return nil
-	}))
-	conn.Call("addEventListener", "error", js.FuncOf(func(this js.Value, args []js.Value) any {
+	})
+	onDisconnect := js.FuncOf(func(this js.Value, args []js.Value) any {
+		// A failed handshake can fire both error and close. Detach on the first.
+		f.disconnect()
 		f.setStateDown()
-		f.conn = js.Null()
-		if !f.closed.Load() {
-			time.AfterFunc(4*time.Second, func() { f.reopen() })
-		}
+		time.AfterFunc(4*time.Second, func() {
+			// Close or a subsequent Open invalidates this socket's retry.
+			if f.conn.Equal(conn) {
+				f.reopen()
+			}
+		})
 		return nil
-	}))
-	conn.Call("addEventListener", "close", js.FuncOf(func(this js.Value, args []js.Value) any {
-		f.setStateDown()
-		f.conn = js.Null()
-		if !f.closed.Load() {
-			time.AfterFunc(4*time.Second, func() { f.reopen() })
-		}
-		return nil
-	}))
+	})
+
+	conn.Call("addEventListener", "message", onMessage)
+	conn.Call("addEventListener", "open", onOpen)
+	conn.Call("addEventListener", "error", onDisconnect)
+	conn.Call("addEventListener", "close", onDisconnect)
+	f.disconnect = func() {
+		f.disconnect = nil
+		conn.Call("removeEventListener", "message", onMessage)
+		conn.Call("removeEventListener", "open", onOpen)
+		conn.Call("removeEventListener", "error", onDisconnect)
+		conn.Call("removeEventListener", "close", onDisconnect)
+		onMessage.Release()
+		onOpen.Release()
+		onDisconnect.Release()
+		conn.Call("close")
+	}
 }
 
 // (AI GENERATED DESCRIPTION): Handles incoming WebSocket events by extracting the event data payload, converting it to a Go byte slice, and passing it to the face’s packet handler.
