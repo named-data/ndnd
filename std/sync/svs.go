@@ -521,6 +521,12 @@ func (s *SvSync) onSyncInterest(interest ndn.Interest) {
 		return
 	}
 
+	// Sync Interests have only the parameters digest after the versioned prefix.
+	name := interest.Name()
+	if len(name) != len(s.prefix)+1 || name.At(-1).Typ != enc.TypeParametersSha256DigestComponent {
+		return
+	}
+
 	// Check if app param is present
 	if interest.AppParam() == nil {
 		log.Debug(s, "onSyncInterest no AppParam, ignoring")
