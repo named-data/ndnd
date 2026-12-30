@@ -583,6 +583,9 @@ func (s *SvSync) enterSteadyState() {
 func (s *SvSync) getPeriodicTimeout() time.Duration {
 	// [Spec] ±10% uniform jitter
 	jitter := s.o.PeriodicTimeout / 10
+	if jitter <= 0 {
+		return s.o.PeriodicTimeout
+	}
 	min := s.o.PeriodicTimeout - jitter
 	max := s.o.PeriodicTimeout + jitter
 	return time.Duration(rand.Int64N(int64(max-min))) + min
