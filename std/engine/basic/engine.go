@@ -143,7 +143,7 @@ func (e *Engine) DetachHandler(prefix enc.Name) error {
 		return ndn.ErrInvalidValue{Item: "prefix", Value: prefix}
 	}
 	n.SetValue(nil)
-	n.Prune()
+	n.PruneIf(func(h ndn.InterestHandler) bool { return h == nil })
 	return nil
 }
 
