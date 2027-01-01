@@ -45,10 +45,14 @@ func (m *NfdMgmtThread) Start() {
 		select {
 		case cmd := <-m.channel:
 			for i := 0; i < cmd.Retries || cmd.Retries < 0; i++ {
-				_, err := m.engine.ExecMgmtCmd(cmd.Module, cmd.Cmd, cmd.Args)
+				resp, err := m.engine.ExecMgmtCmd(cmd.Module, cmd.Cmd, cmd.Args)
 				if err != nil {
 					log.Error(m, "Forwarder command failed", "err", err, "attempt", i,
 						"module", cmd.Module, "cmd", cmd.Cmd, "args", cmd.Args)
+					// A removed face cannot recover. Let later route updates proceed.
+					if r, ok := resp.(*mgmt.ControlResponse); ok && r != nil && r.Val != nil && r.Val.StatusCode == 410 {
+						break
+					}
 					time.Sleep(100 * time.Millisecond)
 				} else {
 					time.Sleep(1 * time.Millisecond)
