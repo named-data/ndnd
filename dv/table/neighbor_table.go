@@ -157,9 +157,9 @@ func (ns *NeighborState) localRoute() enc.Name {
 func (ns *NeighborState) routeRegister(faceId uint64) {
 	ns.faceId = faceId
 
-	registerFibNexthop := func(route enc.Name) {
+	register := func(module string, route enc.Name) {
 		ns.nt.nfdc.Exec(nfdc.NfdMgmtCmd{
-			Module: "fib",
+			Module: module,
 			Cmd:    "add-nexthop",
 			Args: &mgmt.ControlArgs{
 				Name:   route,
@@ -169,23 +169,11 @@ func (ns *NeighborState) routeRegister(faceId uint64) {
 			Retries: 3,
 		})
 	}
-	registerPetEgress := func(route enc.Name) {
-		ns.nt.nfdc.Exec(nfdc.NfdMgmtCmd{
-			Module: "pet",
-			Cmd:    "add-egress",
-			Args: &mgmt.ControlArgs{
-				Name:   route,
-				Egress: &mgmt.EgressRecord{Name: ns.Name.Clone()},
-			},
-			Retries: 3,
-		})
-	}
 
-	registerFibNexthop(ns.Name)
-
-	// For fetching advertisements from neighbor
-	localRoute := ns.localRoute()
-	registerPetEgress(localRoute)
+	register("fib", ns.Name)
+	// A localhop advertisement must stay on the neighbor face even when
+	// the router FIB temporarily prefers a path through another site.
+	register("pet", ns.localRoute())
 }
 
 // Single attempt to unregister the route
@@ -194,9 +182,9 @@ func (ns *NeighborState) routeUnregister() {
 		return // not set
 	}
 
-	unregisterFibNexthop := func(route enc.Name) {
+	unregister := func(module string, route enc.Name) {
 		ns.nt.nfdc.Exec(nfdc.NfdMgmtCmd{
-			Module: "fib",
+			Module: module,
 			Cmd:    "remove-nexthop",
 			Args: &mgmt.ControlArgs{
 				Name:   route,
@@ -205,21 +193,7 @@ func (ns *NeighborState) routeUnregister() {
 			Retries: 1,
 		})
 	}
-	unregisterPetEgress := func(route enc.Name) {
-		ns.nt.nfdc.Exec(nfdc.NfdMgmtCmd{
-			Module: "pet",
-			Cmd:    "remove-egress",
-			Args: &mgmt.ControlArgs{
-				Name:   route,
-				Egress: &mgmt.EgressRecord{Name: ns.Name.Clone()},
-			},
-			Retries: 1,
-		})
-	}
 
-	unregisterFibNexthop(ns.Name)
-
-	// Always remove local data routes to neighbor
-	localRoute := ns.localRoute()
-	unregisterPetEgress(localRoute)
+	unregister("fib", ns.Name)
+	unregister("pet", ns.localRoute())
 }
