@@ -213,7 +213,12 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 		return resError
 	}
 
-	pfx.Announce(prefix, faceId, cost, false, params.ValidityPeriod)
+	// The signed PA carries the optional management Multicast flag.
+	controls, err := mgmt.ParseControlArgs(enc.NewWireView(piWire), true)
+	if err != nil {
+		return resError
+	}
+	pfx.Announce(prefix, faceId, cost, controls.Multicast, params.ValidityPeriod)
 
 	return &mgmt.ControlResponse{
 		Val: &mgmt.ControlResponseVal{
