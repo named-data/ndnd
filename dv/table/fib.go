@@ -45,6 +45,8 @@ type Fib struct {
 	names    map[uint64]enc.Name
 	prefixes map[uint64][]FibEntry
 	mark     map[uint64]bool
+
+	biftDirty bool
 }
 
 // (AI GENERATED DESCRIPTION): Creates a new Fib instance with the supplied configuration and NFD control thread, initializing its internal maps for name‑to‑name, prefix‑to‑entries, and mark flags.
@@ -114,6 +116,7 @@ func (fib *Fib) UpdateH(nameH uint64, name enc.Name, newEntries []FibEntry) bool
 	finalEntries := make([]FibEntry, 0, len(oldEntries))
 	for _, oldEntry := range oldEntries {
 		if oldEntry.Cost >= config.CostPfxInfinity {
+			fib.biftDirty = true
 			fib.nfdc.Exec(nfdc.NfdMgmtCmd{
 				Module: "rib",
 				Cmd:    "unregister",
@@ -136,6 +139,7 @@ func (fib *Fib) UpdateH(nameH uint64, name enc.Name, newEntries []FibEntry) bool
 			continue
 		}
 
+		fib.biftDirty = true
 		fib.nfdc.Exec(nfdc.NfdMgmtCmd{
 			Module: "rib",
 			Cmd:    "register",
@@ -181,4 +185,16 @@ func (fib *Fib) RemoveUnmarked() {
 			}
 		}
 	}
+}
+
+// RebuildBiftIfChanged queues one rebuild after all route changes in this batch.
+// The forwarder owns the BIFT and may run in a separate process.
+func (fib *Fib) RebuildBiftIfChanged() {
+	if !fib.biftDirty {
+		return
+	}
+	fib.nfdc.Exec(nfdc.NfdMgmtCmd{
+		Module: "bift", Cmd: "rebuild", Args: &mgmt.ControlArgs{}, Retries: 3,
+	})
+	fib.biftDirty = false
 }

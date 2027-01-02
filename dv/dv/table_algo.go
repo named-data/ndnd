@@ -3,7 +3,6 @@ package dv
 import (
 	"github.com/named-data/ndnd/dv/config"
 	"github.com/named-data/ndnd/dv/table"
-	"github.com/named-data/ndnd/fw/bier"
 	enc "github.com/named-data/ndnd/std/encoding"
 	"github.com/named-data/ndnd/std/log"
 )
@@ -136,11 +135,6 @@ func (dv *Router) updateFib() {
 		}
 	}
 	dv.fib.RemoveUnmarked()
+	dv.fib.RebuildBiftIfChanged()
 	dv.updateStatusRoutes(names)
-
-	// Rebuild the BIFT whenever the FIB changes so BIER forwarding paths
-	// are always consistent with the routing table.
-	if bier.IsBierEnabled() {
-		bier.Bift.BuildFromFib()
-	}
 }
