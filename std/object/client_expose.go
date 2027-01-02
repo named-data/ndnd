@@ -95,5 +95,9 @@ func (c *Client) prefixInsertionInnerContent(args ndn.Announcement, withdraw boo
 	if args.Cost > 0 {
 		content.Cost = optional.Some(args.Cost)
 	}
-	return content.Bytes()
+	wire := content.Bytes()
+	if args.Multicast {
+		wire = append(wire, (&mgmt.ControlArgs{Multicast: true}).Bytes()...)
+	}
+	return wire
 }
