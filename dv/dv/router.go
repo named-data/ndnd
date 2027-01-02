@@ -42,8 +42,8 @@ type Router struct {
 	statusMu      sync.Mutex
 	statusUpdated time.Time
 	statusObjects *storage.MemoryFifoDir
-	// Dataset prefix mappings to remote egress routers, protected by mutex.
-	statusRoutes map[uint64]enc.Name
+	// Routers with queued PSD and status PET mappings, protected by mutex.
+	controlRoutes map[uint64]enc.Name
 
 	// channel to stop the DV
 	stop chan bool
@@ -137,7 +137,6 @@ func NewRouter(config *config.Config, engine ndn.Engine) (*Router, error) {
 		nfdc:          nfdc.NewNfdMgmtThread(engine),
 		mutex:         sync.Mutex{},
 		statusObjects: storage.NewMemoryFifoDir(32),
-		statusRoutes:  make(map[uint64]enc.Name),
 	}
 
 	// Initialize advertisement module
@@ -195,6 +194,9 @@ func (dv *Router) Start() (err error) {
 		return err
 	}
 
+	// Include the local router in PSD before any handler can trigger a FIB update.
+	dv.rib.Set(dv.config.RouterName(), dv.config.RouterName(), 0)
+
 	// Register interest handlers
 	if err = dv.register(); err != nil {
 		return err
@@ -204,8 +206,7 @@ func (dv *Router) Start() (err error) {
 	dv.pfx.Start()
 	defer dv.pfx.Stop()
 
-	// Add self to the RIB and make initial advertisement
-	dv.rib.Set(dv.config.RouterName(), dv.config.RouterName(), 0)
+	// Make the initial advertisement.
 	dv.advert.generate()
 
 	// Initialize prefix state
@@ -327,41 +328,6 @@ func (dv *Router) execMgmtRetry(module, cmd string, args *mgmt.ControlArgs) {
 		log.Error(dv, "Forwarder command failed", "err", err, "attempt", i,
 			"module", module, "cmd", cmd, "args", args)
 		time.Sleep(100 * time.Millisecond)
-	}
-}
-
-// updatePsdSyncPrefix updates the PSD sync prefix PET entry with all routers as egress for BIER delivery.
-func (dv *Router) updatePsdPrefix() {
-	dv.mutex.Lock()
-	synPfx := dv.pfx.SyncPrefix()
-	grpPfx := dv.pfx.GroupPrefix()
-	routers := dv.rib.SnapshotReachableNames()
-	dv.mutex.Unlock()
-
-	// First, remove existing egress entries for this prefix
-	for _, router := range routers {
-		dv.execMgmtRetry("pet", "remove-egress", &mgmt.ControlArgs{
-			Name:   synPfx,
-			Egress: &mgmt.EgressRecord{Name: router.Clone()},
-		})
-		// Protocol naming convention
-		dv.execMgmtRetry("pet", "remove-egress", &mgmt.ControlArgs{
-			Name:   grpPfx.Clone().Append(router.Clone()...),
-			Egress: &mgmt.EgressRecord{Name: router.Clone()},
-		})
-	}
-	// Then add all routers as egress
-	for _, router := range routers {
-		dv.execMgmtRetry("pet", "add-egress", &mgmt.ControlArgs{
-			Name:      synPfx,
-			Egress:    &mgmt.EgressRecord{Name: router.Clone()},
-			Multicast: true,
-		})
-		// Protocol naming convention
-		dv.execMgmtRetry("pet", "add-egress", &mgmt.ControlArgs{
-			Name:   grpPfx.Clone().Append(router.Clone()...),
-			Egress: &mgmt.EgressRecord{Name: router.Clone()},
-		})
 	}
 }
 

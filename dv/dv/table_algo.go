@@ -2,9 +2,11 @@ package dv
 
 import (
 	"github.com/named-data/ndnd/dv/config"
+	"github.com/named-data/ndnd/dv/nfdc"
 	"github.com/named-data/ndnd/dv/table"
 	enc "github.com/named-data/ndnd/std/encoding"
 	"github.com/named-data/ndnd/std/log"
+	mgmt "github.com/named-data/ndnd/std/ndn/mgmt_2022"
 )
 
 // postUpdateRib should be called after the RIB has been updated.
@@ -13,7 +15,6 @@ import (
 func (dv *Router) postUpdateRib() {
 	dv.updateFib()
 	dv.advert.generate()
-	dv.updatePsdPrefix()
 }
 
 // updateRib computes the RIB chnages for this neighbor
@@ -115,8 +116,9 @@ func (dv *Router) updateFib() {
 
 	// Update paths to all routers from RIB
 	for hash, router := range dv.rib.Entries() {
-		// Skip if this is us
+		// Include the local router in PSD without adding a FIB route.
 		if router.Name().Equal(dv.config.RouterName()) {
+			names[hash] = router.Name()
 			continue
 		}
 
@@ -136,5 +138,49 @@ func (dv *Router) updateFib() {
 	}
 	dv.fib.RemoveUnmarked()
 	dv.fib.RebuildBiftIfChanged()
-	dv.updateStatusRoutes(names)
+	dv.updateControlRoutes(names)
+}
+
+// Queue PET changes under the same lock and in the same order as FIB updates.
+// A path or cost change alone does not change the egress router.
+func (dv *Router) updateControlRoutes(reachable map[uint64]enc.Name) {
+	for hash, name := range reachable {
+		if _, ok := dv.controlRoutes[hash]; !ok {
+			dv.queueControlRoutes("add-egress", name)
+		}
+	}
+	for hash, name := range dv.controlRoutes {
+		if _, ok := reachable[hash]; !ok {
+			dv.queueControlRoutes("remove-egress", name)
+		}
+	}
+	dv.controlRoutes = reachable
+}
+
+func (dv *Router) queueControlRoutes(cmd string, router enc.Name) {
+	queue := func(prefix enc.Name, multicast bool) {
+		dv.nfdc.Exec(nfdc.NfdMgmtCmd{
+			Module: "pet",
+			Cmd:    cmd,
+			Args: &mgmt.ControlArgs{
+				Name:      prefix,
+				Egress:    &mgmt.EgressRecord{Name: router.Clone()},
+				Multicast: multicast,
+			},
+			Retries: -1,
+		})
+	}
+
+	// Keep the Data route in place while the router is a Sync egress.
+	data := dv.pfx.GroupPrefix().Clone().Append(router...)
+	if cmd == "add-egress" {
+		queue(data, false)
+		queue(dv.pfx.SyncPrefix(), true)
+	} else {
+		queue(dv.pfx.SyncPrefix(), false)
+		queue(data, false)
+	}
+	if !router.Equal(dv.config.RouterName()) {
+		queue(config.StatusDatasetPrefix(router), false)
+	}
 }

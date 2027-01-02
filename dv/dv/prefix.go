@@ -29,9 +29,7 @@ type PrefixModule struct {
 	client             ndn.Client
 	insertionTrust     *sec.TrustConfig
 	replicatePsd       bool
-	pfxGroup           enc.Name
 	insertPrefix       enc.Name
-	pfxSeen            map[uint64]enc.Name
 	pfxSubs            map[uint64]enc.Name
 	petPrefixes        map[uint64]map[string]enc.Name
 	seenPrefixVersions map[prefixVersionKey]uint64
@@ -70,7 +68,6 @@ func NewPrefixModule(
 
 	// Subscription List
 	pfxSubs := make(map[uint64]enc.Name)
-	pfxSeen := make(map[uint64]enc.Name)
 	petPrefixes := make(map[uint64]map[string]enc.Name)
 	seenPrefixVersions := make(map[prefixVersionKey]uint64)
 
@@ -109,11 +106,9 @@ func NewPrefixModule(
 		client:         objectClient,
 		insertionTrust: insertionTrust,
 		replicatePsd:   config.PrefixStateReplicationEnabled(),
-		pfxGroup:       config.PrefixStatePrefix().Clone(),
 		insertPrefix: enc.LOCALHOP.
 			Append(enc.NewGenericComponent("route")).
 			Append(enc.NewGenericComponent("insert")),
-		pfxSeen:            pfxSeen,
 		pfxSubs:            pfxSubs,
 		petPrefixes:        petPrefixes,
 		seenPrefixVersions: seenPrefixVersions,
@@ -145,40 +140,23 @@ func (pfx *PrefixModule) Stop() {
 	pfx.pfxSvs.Stop()
 }
 
+// Subscribe even if the publisher is currently unreachable. Only the RIB
+// controls its PET routes, since a Sync update may outlive the route.
 func (pfx *PrefixModule) onPublisher(name enc.Name) {
 	if name.Equal(pfx.routerName) {
 		return
 	}
 
 	hash := name.Hash()
-	var shouldInstall bool
 	var shouldSubscribe bool
 
 	pfx.mu.Lock()
-	if _, ok := pfx.pfxSeen[hash]; !ok {
-		pfx.pfxSeen[hash] = name.Clone()
-		shouldInstall = true
-	}
 	if _, ok := pfx.pfxSubs[hash]; !ok {
 		pfx.pfxSubs[hash] = name.Clone()
 		shouldSubscribe = true
 	}
 	pfx.mu.Unlock()
 
-	if shouldInstall && pfx.replicatePsd {
-		if pfx.nfdc != nil {
-			route := pfx.pfxGroup.Append(name...)
-			pfx.nfdc.Exec(nfdc.NfdMgmtCmd{
-				Module: "pet",
-				Cmd:    "add-egress",
-				Args: &mgmt.ControlArgs{
-					Name:   route,
-					Egress: &mgmt.EgressRecord{Name: name.Clone()},
-				},
-				Retries: -1,
-			})
-		}
-	}
 	if shouldSubscribe {
 		err := pfx.pfxSvs.SubscribePublisher(name, func(sp ndn_sync.SvsPub) {
 			pfx.mu.Lock()

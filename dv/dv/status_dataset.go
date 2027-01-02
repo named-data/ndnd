@@ -5,12 +5,10 @@ import (
 	"time"
 
 	"github.com/named-data/ndnd/dv/config"
-	"github.com/named-data/ndnd/dv/nfdc"
 	"github.com/named-data/ndnd/dv/tlv"
 	enc "github.com/named-data/ndnd/std/encoding"
 	"github.com/named-data/ndnd/std/log"
 	"github.com/named-data/ndnd/std/ndn"
-	mgmt "github.com/named-data/ndnd/std/ndn/mgmt_2022"
 	rdr "github.com/named-data/ndnd/std/ndn/rdr_2024"
 	"github.com/named-data/ndnd/std/utils"
 )
@@ -97,23 +95,4 @@ func (dv *Router) replyStatusDataset(args ndn.InterestHandlerArgs) {
 	if err := args.Reply(enc.Wire{packet}); err != nil {
 		log.Debug(dv, "Failed to reply with routing status dataset", "err", err)
 	}
-}
-
-// Called with the router mutex held, alongside the normal FIB update.
-func (dv *Router) updateStatusRoutes(reachable map[uint64]enc.Name) {
-	for hash, name := range reachable {
-		if _, exists := dv.statusRoutes[hash]; !exists {
-			dv.nfdc.Exec(nfdc.NfdMgmtCmd{Module: "pet", Cmd: "add-egress", Args: &mgmt.ControlArgs{
-				Name: config.StatusDatasetPrefix(name), Egress: &mgmt.EgressRecord{Name: name.Clone()},
-			}, Retries: -1})
-		}
-	}
-	for hash, name := range dv.statusRoutes {
-		if _, exists := reachable[hash]; !exists {
-			dv.nfdc.Exec(nfdc.NfdMgmtCmd{Module: "pet", Cmd: "remove-egress", Args: &mgmt.ControlArgs{
-				Name: config.StatusDatasetPrefix(name), Egress: &mgmt.EgressRecord{Name: name.Clone()},
-			}, Retries: -1})
-		}
-	}
-	dv.statusRoutes = reachable
 }
