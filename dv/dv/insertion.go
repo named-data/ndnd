@@ -148,7 +148,18 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 		return resError
 	}
 
-	if params.ValidityPeriod != nil {
+	controls, err := mgmt.ParseControlArgs(enc.NewWireView(piWire), true)
+	if err != nil {
+		return resError
+	}
+
+	// An explicit zero lifetime withdraws the incoming face, even if the PA is expired.
+	withdraw := controls.ExpirationPeriod.GetOr(1) == 0
+	if withdraw && faceId == 0 {
+		// Face zero would withdraw the entire prefix.
+		return resError
+	}
+	if !withdraw && params.ValidityPeriod != nil {
 		now := time.Now().UTC()
 		if params.ValidityPeriod.NotBefore != "" {
 			notBefore, err := time.Parse(spec.TimeFmt, params.ValidityPeriod.NotBefore)
@@ -198,12 +209,6 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 		return resError
 	}
 
-	// The signed PA carries the optional management Multicast flag.
-	controls, err := mgmt.ParseControlArgs(enc.NewWireView(piWire), true)
-	if err != nil {
-		return resError
-	}
-
 	// Publishers of a shared prefix have independent version sequences.
 	key := prefixVersionKey{prefix: prefix.TlvStr()}
 	if signature := object.Signature(); signature != nil {
@@ -232,7 +237,11 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 	pfx.seenPrefixVersions[key] = version
 	pfx.mu.Unlock()
 
-	pfx.Announce(prefix, faceId, cost, controls.Multicast, params.ValidityPeriod)
+	if withdraw {
+		pfx.Withdraw(prefix, faceId)
+	} else {
+		pfx.Announce(prefix, faceId, cost, controls.Multicast, params.ValidityPeriod)
+	}
 
 	return &mgmt.ControlResponse{
 		Val: &mgmt.ControlResponseVal{
