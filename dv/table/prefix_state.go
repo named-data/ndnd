@@ -27,7 +27,7 @@ type PrefixEntry struct {
 	Name enc.Name
 	// Default to false
 	Multicast bool
-	// ValidityPeriod from prefix inserter side, optional.
+	// Validity advertised for the prefix as a whole.
 	ValidityPeriod *spec.ValidityPeriod
 	// Only known for the local router when inserted via face-aware APIs.
 	NextHops []PrefixNextHop
@@ -44,11 +44,13 @@ type PrefixSnapshotEntry struct {
 type ExpiredPrefix struct {
 	Router enc.Name
 	Name   enc.Name
+	Face   uint64 // Nonzero for a local next hop, zero for the egress itself.
 }
 
 type PrefixNextHop struct {
-	Face uint64
-	Cost uint64
+	Face     uint64
+	Cost     uint64
+	validity *spec.ValidityPeriod
 }
 
 // NewPrefixState creates the local prefix state table.
@@ -111,11 +113,6 @@ func (pt *PrefixState) Announce(name enc.Name, face uint64, cost uint64, multica
 		publishAdd = true
 	}
 
-	if !sameValidityPeriod(entry.ValidityPeriod, validity) {
-		entry.ValidityPeriod = cloneValidityPeriod(validity)
-		publishAdd = true
-	}
-
 	if face == 0 && cost == 0 {
 		log.Info(pt, "Local announce", "name", name)
 		// Route-only announcements should not retain local face/cost state.
@@ -123,8 +120,9 @@ func (pt *PrefixState) Announce(name enc.Name, face uint64, cost uint64, multica
 	} else {
 		log.Info(pt, "Local announce", "name", name, "face", face, "cost", cost)
 		nexthop := PrefixNextHop{
-			Face: face,
-			Cost: cost,
+			Face:     face,
+			Cost:     cost,
+			validity: cloneValidityPeriod(validity),
 		}
 
 		found := false
@@ -138,8 +136,13 @@ func (pt *PrefixState) Announce(name enc.Name, face uint64, cost uint64, multica
 		if !found {
 			entry.NextHops = append(entry.NextHops, nexthop)
 		}
+		validity = entry.nextHopValidity()
 	}
 
+	if !sameValidityPeriod(entry.ValidityPeriod, validity) {
+		entry.ValidityPeriod = cloneValidityPeriod(validity)
+		publishAdd = true
+	}
 	if publishAdd {
 		pt.publishAdd(hash)
 	}
@@ -182,7 +185,25 @@ func (pt *PrefixState) Withdraw(name enc.Name, face uint64) {
 		// remove the entry and publish right away
 		pt.publishRemoveEntry(entry)
 		delete(pt.me.Prefixes, hash)
+	} else if validity := entry.nextHopValidity(); !sameValidityPeriod(entry.ValidityPeriod, validity) {
+		entry.ValidityPeriod = cloneValidityPeriod(validity)
+		pt.publishAdd(hash)
 	}
+}
+
+// Keep advertising while any local next hop is valid. NotAfter is fixed-width UTC.
+func (entry *PrefixEntry) nextHopValidity() *spec.ValidityPeriod {
+	var latest *spec.ValidityPeriod
+	for _, hop := range entry.NextHops {
+		v := hop.validity
+		if v == nil || v.NotAfter == "" {
+			return v
+		}
+		if latest == nil || v.NotAfter > latest.NotAfter {
+			latest = v
+		}
+	}
+	return latest
 }
 
 // Publishes the update to the network.
@@ -303,31 +324,46 @@ func (pt *PrefixState) EntryCount() int {
 
 // IsValidAt returns true if the prefix is currently within its validity window.
 func (entry *PrefixEntry) IsValidAt(now time.Time) bool {
-	if entry.ValidityPeriod == nil {
+	return validAt(entry.ValidityPeriod, now)
+}
+
+func validAt(validity *spec.ValidityPeriod, now time.Time) bool {
+	if validity == nil {
 		return true
 	}
 
-	if entry.ValidityPeriod.NotBefore != "" {
-		if notBefore, err := time.Parse(spec.TimeFmt, entry.ValidityPeriod.NotBefore); err == nil && now.Before(notBefore) {
+	if validity.NotBefore != "" {
+		if notBefore, err := time.Parse(spec.TimeFmt, validity.NotBefore); err == nil && now.Before(notBefore) {
 			return false
 		}
 	}
-	if entry.ValidityPeriod.NotAfter != "" {
-		if notAfter, err := time.Parse(spec.TimeFmt, entry.ValidityPeriod.NotAfter); err == nil && now.After(notAfter) {
+	if validity.NotAfter != "" {
+		if notAfter, err := time.Parse(spec.TimeFmt, validity.NotAfter); err == nil && now.After(notAfter) {
 			return false
 		}
 	}
 	return true
 }
 
-// PruneExpired removes expired prefix entries and returns removed tuples.
-// For local entries, corresponding remove updates are also published.
+// PruneExpired removes expired next hops and withdraws the egress only after the last one expires.
 func (pt *PrefixState) PruneExpired(now time.Time) (expired []ExpiredPrefix, dirty bool) {
 	expired = make([]ExpiredPrefix, 0)
 
 	for _, router := range pt.routers {
 		for key, entry := range router.Prefixes {
-			if entry.IsValidAt(now) {
+			if router == pt.me && len(entry.NextHops) > 0 {
+				entry.NextHops = slices.DeleteFunc(entry.NextHops, func(hop PrefixNextHop) bool {
+					if validAt(hop.validity, now) {
+						return false
+					}
+					expired = append(expired, ExpiredPrefix{Router: router.Name.Clone(), Name: entry.Name.Clone(), Face: hop.Face})
+					dirty = true
+					return true
+				})
+				if len(entry.NextHops) > 0 {
+					continue
+				}
+			} else if entry.IsValidAt(now) {
 				continue
 			}
 

@@ -514,13 +514,19 @@ func (pfx *PrefixModule) pruneExpired() {
 
 	pfx.mu.Lock()
 	expired, _ := pfx.pfx.PruneExpired(now)
+	var nextHopOps []petNextHopOp
 	petOps := make([]petEgressOp, 0, len(expired))
 	for _, item := range expired {
+		if item.Face != 0 {
+			nextHopOps = append(nextHopOps, petNextHopOp{verb: "remove-nexthop", name: item.Name, face: item.Face})
+			continue
+		}
 		petOps = append(petOps, pfx.removeRouterPrefixPet(item.Router, item.Name)...)
 	}
 	pfx.mu.Unlock()
 
 	pfx.applyPetOps(petOps)
+	pfx.applyNextHopOps(nextHopOps)
 }
 
 func (pfx *PrefixModule) pruneMissingFaces() {
