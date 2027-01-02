@@ -34,7 +34,7 @@ type PrefixModule struct {
 	pfxSeen            map[uint64]enc.Name
 	pfxSubs            map[uint64]enc.Name
 	petPrefixes        map[uint64]map[string]enc.Name
-	seenPrefixVersions map[string]uint64
+	seenPrefixVersions map[prefixVersionKey]uint64
 	prefixPruneStop    chan struct{}
 	faceEventsStop     chan struct{}
 	faceEventsDone     chan struct{}
@@ -72,7 +72,7 @@ func NewPrefixModule(
 	pfxSubs := make(map[uint64]enc.Name)
 	pfxSeen := make(map[uint64]enc.Name)
 	petPrefixes := make(map[uint64]map[string]enc.Name)
-	seenPrefixVersions := make(map[string]uint64)
+	seenPrefixVersions := make(map[prefixVersionKey]uint64)
 
 	// SVS delivery agent for syncing prefix state across all NDN routers.
 	pfxSvs, err := ndn_sync.NewSvsALO(ndn_sync.SvsAloOpts{

@@ -97,6 +97,11 @@ func (pfx *PrefixModule) onInsertion(args ndn.InterestHandlerArgs) {
 	})
 }
 
+type prefixVersionKey struct {
+	prefix string
+	signer string
+}
+
 func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64) *mgmt.ControlResponse {
 	resError := &mgmt.ControlResponse{
 		Val: &mgmt.ControlResponseVal{
@@ -135,26 +140,6 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 		log.Warn(pfx, "Prefix Announcement Object name not in correct format", "name", object.Name())
 		return resError
 	}
-
-	// Check if we've seen a newer version of this prefix insertion.
-	prefixStr := string(prefix.Bytes())
-	pfx.mu.Lock()
-	if lastVersion, exists := pfx.seenPrefixVersions[prefixStr]; exists && lastVersion >= version {
-		pfx.mu.Unlock()
-		log.Info(pfx, "Rejecting older or duplicate prefix insertion",
-			"prefix", prefix,
-			"version", version,
-			"lastVersion", lastVersion)
-		return &mgmt.ControlResponse{
-			Val: &mgmt.ControlResponseVal{
-				StatusCode: 409,
-				StatusText: "Older or duplicate prefix insertion version",
-				Params:     nil,
-			},
-		}
-	}
-	pfx.seenPrefixVersions[prefixStr] = version
-	pfx.mu.Unlock()
 
 	piWire := object.Content()
 	params, err := tlv.ParsePrefixInsertionInnerContent(enc.NewWireView(piWire), true)
@@ -218,6 +203,35 @@ func (pfx *PrefixModule) onPrefixInsertionObject(object ndn.Data, faceId uint64)
 	if err != nil {
 		return resError
 	}
+
+	// Publishers of a shared prefix have independent version sequences.
+	key := prefixVersionKey{prefix: prefix.TlvStr()}
+	if signature := object.Signature(); signature != nil {
+		locator := signature.KeyName()
+		if name, err := sec.KeyNameFromLocator(locator); err == nil {
+			locator = name
+		}
+		key.signer = locator.TlvStr()
+	}
+
+	pfx.mu.Lock()
+	if lastVersion, exists := pfx.seenPrefixVersions[key]; exists && lastVersion >= version {
+		pfx.mu.Unlock()
+		log.Info(pfx, "Rejecting older or duplicate prefix insertion",
+			"prefix", prefix,
+			"version", version,
+			"lastVersion", lastVersion)
+		return &mgmt.ControlResponse{
+			Val: &mgmt.ControlResponseVal{
+				StatusCode: 409,
+				StatusText: "Older or duplicate prefix insertion version",
+				Params:     nil,
+			},
+		}
+	}
+	pfx.seenPrefixVersions[key] = version
+	pfx.mu.Unlock()
+
 	pfx.Announce(prefix, faceId, cost, controls.Multicast, params.ValidityPeriod)
 
 	return &mgmt.ControlResponse{
